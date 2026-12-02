@@ -30,6 +30,7 @@ set(GAMEPWNAGE_SOURCES
     src/logger.c
     src/mem.c
     src/memscan.c
+    src/multihook.c
     src/nop.c
     src/plthook.c
     src/proc.c
@@ -44,6 +45,7 @@ set(GAMEPWNAGE_HEADERS
     include/gamepwnage/logger.h
     include/gamepwnage/mem.h
     include/gamepwnage/memscan.h
+    include/gamepwnage/multihook.h
     include/gamepwnage/nop.h
     include/gamepwnage/plthook.h
     include/gamepwnage/proc.h

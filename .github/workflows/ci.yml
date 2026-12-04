@@ -32,8 +32,14 @@ jobs:
             cmake ninja-build gcc g++ \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
             gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
-            gcc-multilib g++-multilib \
-            qemu-user-static
+            gcc-multilib g++-multilib
+          . /etc/os-release
+          if [ "${VERSION_ID}" = "26.04" ]; then
+            sudo apt-get install -y qemu-user qemu-user-binfmt
+          else
+            sudo apt-get install -y qemu-user-static || \
+              sudo apt-get install -y qemu-user qemu-user-binfmt
+          fi
 
       - name: matrix tests
         run: |

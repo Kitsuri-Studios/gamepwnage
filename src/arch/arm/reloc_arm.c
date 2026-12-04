@@ -225,14 +225,20 @@ static bool reloc_thumb16(relo_buf *b, uintptr_t pc, uint16_t insn,
         unsigned cond = (insn >> 8) & 0xf;
         int32_t imm = sign_extend((insn & 0xff) << 1, 9);
         uintptr_t dst = (pc + (uintptr_t)imm) | 1u;
-
-        if (!rb_u16(b, (uint16_t)(0xd000 | (cond << 8) | 2)))
+        // flip cond then skip abs on fallthrough
+        unsigned inv = cond ^ 1u;
+        size_t slot = b->len;
+        if (!rb_u16(b, 0))
             return false;
-        if (!rb_u16(b, 0xbf00))
+        if (!emit_thumb_abs_b(b, dst))
             return false;
-        if (!rb_u16(b, 0xe003))
+        int32_t off = (int32_t)(b->len - slot - 4);
+        if (off < 0 || off > 254 || (off & 1))
             return false;
-        return emit_thumb_abs_b(b, dst);
+        uint16_t enc = (uint16_t)(0xd000 | (inv << 8) | ((off >> 1) & 0xff));
+        b->out[slot] = (uint8_t)(enc & 0xff);
+        b->out[slot + 1] = (uint8_t)(enc >> 8);
+        return true;
     }
 
     // B 11 bit signed offset
@@ -250,22 +256,27 @@ static bool reloc_thumb16(relo_buf *b, uintptr_t pc, uint16_t insn,
         return emit_thumb_mov_imm32(b, rd, dst);
     }
 
-    // CBZ / CBNZ
+    // cbz/cbnz: flip then patch skip over abs (nop pad changes size)
     if ((insn & 0xf500) == 0xb100) {
-        unsigned rn = insn & 7;
         int32_t imm = ((insn >> 3) & 0x1f) << 1;
         if (insn & 0x0200)
             imm |= 0x40;
         uintptr_t dst = (pc + (uintptr_t)imm) | 1u;
-        uint16_t near = (uint16_t)((insn & 0xfd07) | (2 << 3));
-        if (!rb_u16(b, near))
+        size_t slot = b->len;
+        if (!rb_u16(b, 0))
             return false;
-        if (!rb_u16(b, 0xbf00))
+        if (!emit_thumb_abs_b(b, dst))
             return false;
-        if (!rb_u16(b, 0xe003))
+        int32_t off = (int32_t)(b->len - slot - 4);
+        if (off < 0 || off > 126 || (off & 1))
             return false;
-        (void)rn;
-        return emit_thumb_abs_b(b, dst);
+        unsigned imm5 = (unsigned)(off >> 1) & 0x1f;
+        unsigned i_bit = (unsigned)(off >> 6) & 1u;
+        // swap cbz/cbnz so taken hits abs
+        uint16_t enc = (uint16_t)(((insn & 0xfd07) ^ 0x0800) | (imm5 << 3) | (i_bit << 9));
+        b->out[slot] = (uint8_t)(enc & 0xff);
+        b->out[slot + 1] = (uint8_t)(enc >> 8);
+        return true;
     }
 
     // ADD Rd, PC

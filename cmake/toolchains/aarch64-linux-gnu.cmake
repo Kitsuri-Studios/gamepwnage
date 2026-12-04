@@ -1,4 +1,4 @@
-# cross → aarch64, run under qemu-aarch64 / qemu-aarch64-static
+# cross aarch64 run under qemu-aarch64 / qemu-aarch64-static
 set(CMAKE_SYSTEM_NAME Linux)
 set(CMAKE_SYSTEM_PROCESSOR aarch64)
 

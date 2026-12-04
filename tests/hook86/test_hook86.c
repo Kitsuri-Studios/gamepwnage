@@ -99,7 +99,7 @@ static int test_gotpc(void)
 
 	TEST_REQUIRE(page != MAP_FAILED, "gotpc mmap");
 
-	// call+0; pop ebx; add ebx, imm — rewrite call to mov ebx, next
+	// call+0 pop ebx then add: rewrite call to mov ebx next
 	page[0] = 0xe8;
 	page[1] = 0;
 	page[2] = 0;

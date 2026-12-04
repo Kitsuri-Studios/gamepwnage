@@ -145,7 +145,7 @@ static int sniff_prev(const uint8_t *b, uintptr_t site, int is_thumb,
         return 1;
     }
 
-    // push imm32; ret — i386 abs shell
+    // push imm32; ret  i386 abs shell
     if (b[0] == 0x68 && b[5] == 0xC3) {
         uint32_t t;
         memcpy(&t, b + 1, 4);

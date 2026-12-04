@@ -20,7 +20,7 @@
 
 static int x86_is_get_pc_thunk(const uint8_t *p, int *out_reg)
 {
-	// mov reg, [esp]; ret  — classic __x86.get_pc_thunk.*
+	// mov reg [esp]; ret  aka get_pc_thunk
 	if (p[0] != 0x8B || p[2] != 0x24 || p[3] != 0xC3)
 		return 0;
 	if ((p[1] & 0xC7) != 0x04)

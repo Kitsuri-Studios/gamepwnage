@@ -43,7 +43,7 @@ esac
 
 for b in "${bins[@]}"; do
   if [[ ! -x "$b" ]]; then
-    echo "missing $b — run ./scripts/qemu-test.sh $ARCH first"
+    echo "missing $b; run ./scripts/qemu-test.sh $ARCH first"
     exit 1
   fi
 done
@@ -88,7 +88,7 @@ target create "$BIN"
 gdb-remote 127.0.0.1:$P
 breakpoint set --name main
 continue
-# stepped into main — resume to exit
+# stepped into main so resume to exit
 continue
 process status
 quit

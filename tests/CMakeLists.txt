@@ -103,6 +103,10 @@ set_target_properties(gpwn_hard_victims PROPERTIES
 	CXX_STANDARD 17
 	CXX_STANDARD_REQUIRED ON
 )
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64|i686|i386")
+	target_compile_options(gpwn_hard_victims PRIVATE
+		-march=x86-64 -mtune=generic -fcf-protection=none)
+endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "i686|i386")
 	set_target_properties(gpwn_hard_victims PROPERTIES POSITION_INDEPENDENT_CODE OFF)
 	target_compile_options(gpwn_hard_victims PRIVATE -fno-pic -fno-pie)
@@ -125,4 +129,7 @@ gpwn_module_test(hard
 	LIBS gpwn_hard_victims
 )
 target_compile_options(gpwn_test_hard PRIVATE -O0)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64|i686|i386")
+	target_compile_options(gpwn_test_hard PRIVATE -fcf-protection=none)
+endif()
 target_include_directories(gpwn_test_hard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/hard)

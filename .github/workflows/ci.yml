@@ -6,7 +6,7 @@ on:
 
 jobs:
   host:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -21,7 +21,7 @@ jobs:
           ./Tester/runners/run_host.sh
 
   matrix:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -32,14 +32,8 @@ jobs:
             cmake ninja-build gcc g++ \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
             gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
-            gcc-multilib g++-multilib
-          . /etc/os-release
-          if [ "${VERSION_ID}" = "26.04" ]; then
-            sudo apt-get install -y qemu-user qemu-user-binfmt
-          else
-            sudo apt-get install -y qemu-user-static || \
-              sudo apt-get install -y qemu-user qemu-user-binfmt
-          fi
+            gcc-multilib g++-multilib \
+            qemu-user-static
 
       - name: matrix tests
         run: |

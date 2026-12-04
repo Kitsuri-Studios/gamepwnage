@@ -32,7 +32,7 @@ jobs:
             cmake ninja-build gcc g++ \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
             gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
-            gcc-multilib g++-multilib \
+            gcc-i686-linux-gnu g++-i686-linux-gnu \
             qemu-user-static
 
       - name: matrix tests

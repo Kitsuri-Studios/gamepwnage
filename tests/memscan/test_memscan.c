@@ -1,0 +1,82 @@
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/mman.h>
+
+#include "memscan.h"
+#include "tester/suite.h"
+
+static int test_bad_and_null(void)
+{
+	TEST_REQUIRE(!sigscan_setup("ZZ ZZ", 0, 0), "sigscan bad sig passed");
+	TEST_REQUIRE(get_sigscan_result(0) == (void *)-1, "sigscan null handle");
+	sigscan_cleanup(0);
+	return 0;
+}
+
+static int test_find_blob(void)
+{
+	size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+	uint8_t *reg = mmap(0, ps * 2, PROT_READ | PROT_WRITE,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	uint8_t blob[32];
+	uint8_t *plant;
+	char sigstr[128];
+	sigscan_handle *h;
+	void *r = 0;
+	int found = 0;
+	int i;
+	int n = 0;
+	uint32_t st = 0x9e3779b9u;
+	static const uint8_t mark[8] = {0x47, 0x50, 0x57, 0x4e, 0x54, 0x45, 0x53, 0x54};
+
+	TEST_REQUIRE(reg != MAP_FAILED, "sigscan mmap");
+	memcpy(blob, mark, 8);
+	for (i = 8; i < 32; i++) {
+		st ^= st << 13;
+		st ^= st >> 17;
+		st ^= st << 5;
+		blob[i] = (uint8_t)(st >> ((i % 4) * 8));
+	}
+	plant = reg + 1024;
+	memcpy(plant, blob, sizeof(blob));
+	for (i = 0; i < 32; i++)
+		n += snprintf(sigstr + n, sizeof(sigstr) - (size_t)n,
+			"%s%02X", i ? " " : "", blob[i]);
+
+	h = sigscan_setup(sigstr, 0, 0);
+	TEST_REQUIRE(h != 0, "sigscan setup");
+	for (i = 0; i < 16 && r != (void *)-1; i++) {
+		r = get_sigscan_result(h);
+		if (r == (void *)plant) {
+			found = 1;
+			break;
+		}
+	}
+	sigscan_cleanup(h);
+	TEST_REQUIRE(found, "sigscan miss");
+
+	{
+		uint8_t sig[4] = {blob[8], blob[9], 0x00, blob[11]};
+		uint8_t mask[4] = {0xff, 0xff, 0x00, 0xff};
+		found = 0;
+		r = 0;
+		h = sigscan_setup_raw(sig, mask, 4, 0, 0);
+		TEST_REQUIRE(h != 0, "sigscan raw setup");
+		for (i = 0; i < 64 && r != (void *)-1; i++) {
+			r = get_sigscan_result(h);
+			if (r == (void *)(plant + 8)) {
+				found = 1;
+				break;
+			}
+		}
+		sigscan_cleanup(h);
+		TEST_REQUIRE(found, "sigscan raw miss");
+	}
+	munmap(reg, ps * 2);
+	return 0;
+}
+
+TEST_MAIN("memscan",
+	TEST_CASE(test_bad_and_null),
+	TEST_CASE(test_find_blob))

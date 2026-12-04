@@ -13,6 +13,7 @@ OS       ?= $(shell uname -s 2>/dev/null || echo unknown)
 
 BUILD_SHARED ?= 0
 DEBUG        ?= 0
+LOGGING      ?= 0
 SIMD         ?= 0
 
 BUILD_DIR    := build
@@ -24,51 +25,70 @@ LDFLAGS      :=
 LDLIBS       :=
 
 SRCS := \
-	src/dynlib.c \
-	src/extras.c \
-	src/inlinehook.c \
-	src/mem.c \
-	src/memscan.c \
-	src/nop.c \
-	src/plthook.c \
-	src/proc.c \
-	src/vftable.c
+	src/bknd/dynlib.c \
+	src/bknd/extras.c \
+	src/bknd/inlinehook.c \
+	src/bknd/logger.c \
+	src/bknd/mem.c \
+	src/bknd/memscan.c \
+	src/bknd/multihook.c \
+	src/bknd/nop.c \
+	src/bknd/plthook.c \
+	src/bknd/proc.c \
+	src/bknd/vftable.c
 
 HEADERS := \
 	$(INC_DIR)/config.h \
 	$(INC_DIR)/dynlib.h \
 	$(INC_DIR)/extras.h \
 	$(INC_DIR)/inlinehook.h \
+	$(INC_DIR)/logger.h \
 	$(INC_DIR)/mem.h \
 	$(INC_DIR)/memscan.h \
+	$(INC_DIR)/multihook.h \
 	$(INC_DIR)/nop.h \
+	$(INC_DIR)/platform.h \
 	$(INC_DIR)/plthook.h \
 	$(INC_DIR)/proc.h \
+	$(INC_DIR)/reloc.h \
 	$(INC_DIR)/vftable.h
 
-ifneq (,$(filter arm% aarch64,$(ARCH)))
-SRCS += src/armhook.c
+ifeq ($(ARCH),aarch64)
+SRCS += \
+	src/arch/aarch64/armhook.c \
+	src/arch/aarch64/reloc_aarch64.c \
+	src/arch/aarch64/pac.c
 HEADERS += $(INC_DIR)/armhook.h
-endif
-
-ifneq (,$(filter x86_64 i386 i686 amd64,$(ARCH)))
-SRCS += src/hook86.c
+CFLAGS_pac.c := -march=armv8.3-a
+else ifneq (,$(filter arm% armv7%,$(ARCH)))
+SRCS += \
+	src/arch/arm/armhook.c \
+	src/arch/arm/reloc_arm.c
+HEADERS += $(INC_DIR)/armhook.h
+else ifneq (,$(filter x86_64 i386 i686 amd64,$(ARCH)))
+SRCS += src/arch/x86/hook86.c
 HEADERS += $(INC_DIR)/hook86.h
 endif
 
-OBJS := $(SRCS:src/%.c=$(BUILD_DIR)/%.o)
+OBJS := $(SRCS:%.c=$(BUILD_DIR)/%.o)
 
 ifeq ($(DEBUG),1)
-CFLAGS += -DGPWN_DEBUG -g -O0
+CFLAGS += -DGPWN_DEBUG -DGPWN_LOGGING -g -O0
 else
 CFLAGS += -O2
 endif
 
+ifeq ($(LOGGING),1)
+CFLAGS += -DGPWN_LOGGING
+endif
+
 ifeq ($(SIMD),1)
 ifneq (,$(filter arm% armv7%,$(ARCH)))
+ifneq ($(ARCH),aarch64)
 CFLAGS += -DUSING_NEON -mfpu=neon -mfloat-abi=hard
 endif
-ifneq (,$(filter aarch64,$(ARCH)))
+endif
+ifeq ($(ARCH),aarch64)
 CFLAGS += -DUSING_NEON
 endif
 ifneq (,$(filter x86_64 i386 i686 amd64,$(ARCH)))
@@ -95,13 +115,14 @@ endif
 all: $(LIB_FILE)
 
 static:
-	@$(MAKE) BUILD_SHARED=0 CC="$(CC)" AR="$(AR)" DEBUG="$(DEBUG)" SIMD="$(SIMD)" ARCH="$(ARCH)" all
+	@$(MAKE) BUILD_SHARED=0 CC="$(CC)" AR="$(AR)" DEBUG="$(DEBUG)" LOGGING="$(LOGGING)" SIMD="$(SIMD)" ARCH="$(ARCH)" all
 
 shared:
-	@$(MAKE) BUILD_SHARED=1 CC="$(CC)" AR="$(AR)" DEBUG="$(DEBUG)" SIMD="$(SIMD)" ARCH="$(ARCH)" all
+	@$(MAKE) BUILD_SHARED=1 CC="$(CC)" AR="$(AR)" DEBUG="$(DEBUG)" LOGGING="$(LOGGING)" SIMD="$(SIMD)" ARCH="$(ARCH)" all
 
-$(BUILD_DIR)/%.o: src/%.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -c $< -o $@
+$(BUILD_DIR)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(CFLAGS_$(notdir $<)) -c $< -o $@
 
 $(BUILD_DIR)/lib$(LIB_NAME).a: $(OBJS)
 	$(AR) rcs $@ $^
@@ -109,9 +130,6 @@ $(BUILD_DIR)/lib$(LIB_NAME).a: $(OBJS)
 
 $(BUILD_DIR)/lib$(LIB_NAME).so: $(OBJS)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
-
-$(BUILD_DIR):
-	mkdir -p $(BUILD_DIR)
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build gcc g++
+
+      - name: host tests
+        run: |
+          chmod +x Tester/runners/run_host.sh Tester/runners/run_matrix.sh
+          ./Tester/runners/run_host.sh
+
+  matrix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build gcc g++ \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
+            gcc-multilib g++-multilib \
+            qemu-user-static
+
+      - name: matrix tests
+        run: |
+          chmod +x Tester/runners/run_host.sh Tester/runners/run_matrix.sh
+          ./Tester/runners/run_matrix.sh

@@ -1,34 +1,29 @@
 /*
  gamepwnage -- Cross Platform Game Hacking API(s)
- Copyright (c) 2024 bitware. All rights reserved.
+ Copyright (c) 2020-2024 bitware and onwards Kitsuri Studios. All rights reserved.
 
  "gamepwnage" is released under the New BSD license (see LICENSE.txt).
  Go to the project home page for more info:
- https://github.com/bitwaree/gamepwnage
+ https://github.com/Kitsuri-Studios/gamepwnage
 */
 
 #pragma once
-#include "config.h"
-// #include <stdint.h>
-// #include <stdbool.h>
 
+#include "platform.h"
 
-#ifndef CONFIG_H_
-//config.h not included
-//default configs
+#include <stddef.h>
 
-//TODO: add default configs
+#ifdef __cplusplus
+extern "C" {
 #endif
 
-// typedef bool BOOL;
-// #define TRUE true;
-// #define FALSE false;
-// typedef uint8_t BYTE;
 
+// Fill directory and or exename buffers from /proc/self/exe. Either may be null.
+GPWNAPI int GetExePath(char *directory, size_t dir_cap,
+    char *exename, size_t exe_cap);
+// Convert a simple rwx style string into PROT flags.
+GPWNAPI int GetPROTfromStr(char *permission_str);
 
-#ifdef NO_EXPORT_SYM
-    #define VISIBILITY_FLAG "hidden"
-#else
-    #define VISIBILITY_FLAG "default"
+#ifdef __cplusplus
+}
 #endif
-

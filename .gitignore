@@ -1,3 +1,20 @@
-/cmake-build-debug-android-ndk-arm64/
+# builds
+/build/
+/build-*/
+/cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+*.a
+*.o
+*.so
+*.so.*
+
+# ide / local
 /.idea/
-/build
+/.cursor/
+/reference/
+
+*.core

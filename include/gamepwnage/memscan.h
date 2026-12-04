@@ -1,21 +1,15 @@
 /*
  gamepwnage -- Cross Platform Game Hacking API(s)
- Copyright (c) 2024-2025 bitware. All rights reserved.
+ Copyright (c) 2020-2024 bitware and onwards Kitsuri Studios. All rights reserved.
 
  "gamepwnage" is released under the New BSD license (see LICENSE.txt).
  Go to the project home page for more info:
- https://github.com/bitwaree/gamepwnage
+ https://github.com/Kitsuri-Studios/gamepwnage
 */
 
 #pragma once
 
-#ifdef GPWN_USING_BUILD_CONFIG
-#include "config.h"
-#else
-#ifndef GPWNAPI
-#define GPWNAPI
-#endif
-#endif
+#include "platform.h"
 
 #include <stdint.h>
 #include <stddef.h>
@@ -26,32 +20,24 @@ extern "C" {
 
 typedef unsigned char byte;
 typedef struct {
-    int flags;                // flags
-    void *next;               // next address
-    size_t sig_size;          // signature length
-    byte* sig;                // signature bytes
-    byte* mask;               // mask bytes
-    char *libname;            // library name
+    int flags;      // which map permissions and modes to use
+    void *next;     // resume cursor after the last hit
+    size_t sig_size;// number of signature bytes
+    byte* sig;      // pattern bytes with wildcards cleared to zero
+    byte* mask;     // nonzero where the pattern byte must match
+    char *libname;  // optional module name filter from maps
 } sigscan_handle;
 
-// flags
-#define GPWN_SIGSCAN_XMEM       1
-#define GPWN_SIGSCAN_WMEM       1 << 1
-#define GPWN_SIGSCAN_FORCEMODE  1 << 3
+#define GPWN_SIGSCAN_XMEM       1       // require executable maps
+#define GPWN_SIGSCAN_WMEM       1 << 1  // require writable maps
+#define GPWN_SIGSCAN_FORCEMODE  1 << 3  // try mprotect when perms are missing
 
-/*
-Note:
-(*) If no flags are specified during setup, scanner will go through all readable
-    memory regions. And if (GPWN_SIGSCAN_XMEM | GPWN_SIGSCAN_WMEM) used as flags,
-    it will only scan memory regions with both read and write protections.
-(*) If GPWN_SIGSCAN_FORCEMODE used, it will attempt overriding protection before
-    reading.
-*/
 GPWNAPI sigscan_handle *sigscan_setup(const char *signature_str,
     const char *libname, int flags);
 GPWNAPI sigscan_handle *sigscan_setup_raw(byte *sigbyte, byte *mask,
     size_t sig_size, const char *libname, int flags);
 GPWNAPI void sigscan_cleanup(sigscan_handle *handle);
+// Return the next match or a sentinel when the scan is finished.
 GPWNAPI void *get_sigscan_result(sigscan_handle *handle);
 
 #ifdef __cplusplus

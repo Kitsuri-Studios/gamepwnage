@@ -1,21 +1,15 @@
 /*
  gamepwnage -- Cross Platform Game Hacking API(s)
- Copyright (c) 2024-2025 bitware. All rights reserved.
+ Copyright (c) 2020-2024 bitware and onwards Kitsuri Studios. All rights reserved.
 
  "gamepwnage" is released under the New BSD license (see LICENSE.txt).
  Go to the project home page for more info:
- https://github.com/bitwaree/gamepwnage
+ https://github.com/Kitsuri-Studios/gamepwnage
 */
 
 #pragma once
 
-#ifdef GPWN_USING_BUILD_CONFIG
-#include "config.h"
-#else
-#ifndef GPWNAPI
-#define GPWNAPI
-#endif
-#endif
+#include "platform.h"
 
 #include <stddef.h>
 
@@ -24,12 +18,12 @@ extern "C" {
 #endif
 
 typedef struct {
-    void **addr;
-    void *original;
+    void **addr;     // GOT slot that was rewritten
+    void *original;  // previous function pointer from that slot
 } plthook_handle;
 
 GPWNAPI plthook_handle *hook_plt(
-    const char *libname, const char *symname, 
+    const char *libname, const char *symname,
     void *fake, void **original
 );
 GPWNAPI void rm_hook_plt(plthook_handle *handle);

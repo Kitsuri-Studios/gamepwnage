@@ -95,8 +95,39 @@ static int test_mmap_near(void)
 	return 0;
 }
 
+static int test_cross_vma(void)
+{
+	size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+	uint8_t *p = mmap(0, ps * 2, PROT_READ | PROT_WRITE,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	uint32_t src = 0x11223344u;
+	uint32_t dst = 0;
+	int rc = 0;
+
+	TEST_REQUIRE(p != MAP_FAILED, "cross vma mmap");
+	if (mprotect(p, ps, PROT_READ) != 0
+		|| mprotect(p + ps, ps, PROT_READ | PROT_WRITE) != 0) {
+		munmap(p, ps * 2);
+		return test_fail("cross vma mprotect");
+	}
+	proc_maps_invalidate();
+	if (!write_mem(p + ps - 2, &src, sizeof(src)))
+		rc = test_fail("cross vma write");
+	proc_maps_invalidate();
+	if (rc == 0 && (get_prot((uintptr_t)(p + ps)) & PROT_WRITE) == 0)
+		rc = test_fail("cross vma write lost neighbour prot");
+	if (rc == 0 && !read_mem(&dst, p + ps - 2, sizeof(dst)))
+		rc = test_fail("cross vma read");
+	proc_maps_invalidate();
+	if (rc == 0 && (get_prot((uintptr_t)(p + ps)) & PROT_WRITE) == 0)
+		rc = test_fail("cross vma read lost neighbour prot");
+	munmap(p, ps * 2);
+	return rc;
+}
+
 TEST_MAIN("mem",
 	TEST_CASE(test_read_write),
 	TEST_CASE(test_write_expect),
 	TEST_CASE(test_get_addr),
-	TEST_CASE(test_mmap_near))
+	TEST_CASE(test_mmap_near),
+	TEST_CASE(test_cross_vma))

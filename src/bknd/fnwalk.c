@@ -148,6 +148,7 @@ GPWNAPI void *fn_next(const void *fn, size_t max_fwd, gpwn_isa isa) {
     if (!max_fwd)
         max_fwd = 0x10000;
     uintptr_t base = code_addr(fn, isa);
+    const uint8_t *bp = (const uint8_t *)base;
     max_fwd = clamp((const void *)base, max_fwd);
     if (!max_fwd)
         return NULL;
@@ -158,14 +159,13 @@ GPWNAPI void *fn_next(const void *fn, size_t max_fwd, gpwn_isa isa) {
     else if (isa == GPWN_ISA_THUMB)
         start = 2;
     else if (isa == GPWN_ISA_X64 || isa == GPWN_ISA_X86) {
-        gpwn_x86_prol k = x86_prol_kind((const uint8_t *)fn, 16,
-            isa == GPWN_ISA_X64);
+        gpwn_x86_prol k = x86_prol_kind(bp, 16, isa == GPWN_ISA_X64);
         size_t pl = x86_prol_len(k, isa == GPWN_ISA_X64);
         start = pl ? pl : 1;
     }
 
     for (size_t off = start; off < max_fwd; off += step) {
-        const uint8_t *p = (const uint8_t *)fn + off;
+        const uint8_t *p = bp + off;
         size_t avail = max_fwd - off;
         if (avail > 16)
             avail = 16;
@@ -184,7 +184,7 @@ GPWNAPI size_t fn_size(const void *fn, size_t max_fwd, gpwn_isa isa) {
     uintptr_t base = code_addr(fn, isa);
     void *n = fn_next((const void *)base, max_fwd, isa);
     if (!n)
-        return max_fwd;
+        return 0;
     return (size_t)((uintptr_t)n - base);
 }
 
@@ -193,8 +193,7 @@ static size_t collect_bls_a64(const uint8_t *fn, size_t fn_len,
     size_t n = 0;
     size_t ninsn = fn_len / 4;
     uintptr_t start = (uintptr_t)fn;
-    uintptr_t end = start + fn_len;
-    /* tail b is still a callee. an internal b is just control flow. */
+
     for (size_t i = 0; i < ninsn && n < max; i++) {
         uint32_t inst;
         memcpy(&inst, fn + i * 4, 4);
@@ -205,30 +204,6 @@ static size_t collect_bls_a64(const uint8_t *fn, size_t fn_len,
         out[n].site = (void *)pc;
         out[n].target = (void *)tgt;
         out[n].kind = GPWN_XREF_BL;
-        n++;
-    }
-    /* b that stays inside this fn is not another function */
-    for (size_t i = 0; i < ninsn && n < max; i++) {
-        uint32_t inst;
-        memcpy(&inst, fn + i * 4, 4);
-        if (!a64_is_b(inst))
-            continue;
-        uintptr_t pc = start + i * 4;
-        uintptr_t tgt = a64_b_bl_target(inst, pc);
-        if (tgt >= start && tgt < end)
-            continue;
-        int dup = 0;
-        for (size_t j = 0; j < n; j++) {
-            if ((uintptr_t)out[j].target == tgt) {
-                dup = 1;
-                break;
-            }
-        }
-        if (dup)
-            continue;
-        out[n].site = (void *)pc;
-        out[n].target = (void *)tgt;
-        out[n].kind = GPWN_XREF_B;
         n++;
     }
     return n;
@@ -417,9 +392,7 @@ GPWNAPI void *fn_find_u32_mask(const void *fn, size_t fn_len,
     if (!fn || fn_len < 4)
         return NULL;
     const uint8_t *p = (const uint8_t *)((uintptr_t)fn & ~1ull);
-    for (size_t off = 0; off + 4 <= fn_len; off += 2) {
-        if (off & 1)
-            continue;
+    for (size_t off = 0; off + 4 <= fn_len; off++) {
         uint32_t w;
         memcpy(&w, p + off, 4);
         if ((w & mask) == (value & mask))
@@ -519,7 +492,7 @@ GPWNAPI void *fn_next_term(const void *fn, size_t max_fwd, gpwn_isa isa) {
             if (k >= n)
                 return NULL;
             uintptr_t at = (uintptr_t)p + k * 4;
-            if (a64_hits(p, k * 4, at))
+            if (a64_hits(p, n * 4, at))
                 continue;
             return (void *)at;
         }
@@ -571,14 +544,22 @@ GPWNAPI size_t fn_span(const void *fn, size_t max_fwd, gpwn_isa isa) {
     if (!max_fwd)
         max_fwd = 0x10000;
     uintptr_t base = code_addr(fn, isa);
-    uintptr_t end = base + max_fwd;
-    void *a = fn_next((const void *)base, max_fwd, isa);
-    void *b = fn_next_term((const void *)base, max_fwd, isa);
-    if (a && (uintptr_t)a > base && (uintptr_t)a < end)
+    size_t room = clamp((const void *)base, max_fwd);
+    if (!room)
+        return 0;
+    void *a = fn_next((const void *)base, room, isa);
+    void *b = fn_next_term((const void *)base, room, isa);
+    uintptr_t end = base + room;
+    int found = 0;
+    if (a && (uintptr_t)a > base && (uintptr_t)a < end) {
         end = (uintptr_t)a;
-    if (b && (uintptr_t)b > base && (uintptr_t)b < end)
+        found = 1;
+    }
+    if (b && (uintptr_t)b > base && (uintptr_t)b < end) {
         end = (uintptr_t)b;
-    return (size_t)(end - base);
+        found = 1;
+    }
+    return found ? (size_t)(end - base) : 0;
 }
 
 GPWNAPI void *fn_find_mask(const void *fn, size_t fn_len,
@@ -695,21 +676,26 @@ GPWNAPI size_t fn_data_refs(const void *fn, size_t fn_len, gpwn_isa isa,
 static int pred_ok(void *callee, gpwn_isa isa, const gpwn_fn_pred *pred) {
     if (!pred)
         return 1;
+    if (!callee)
+        return 0;
+    callee = (void *)code_addr(callee, isa);
     int need_span = pred->size_min || pred->size_max || pred->umask
         || pred->must_ref
         || (pred->pat && pred->plen && !pred->pat_entry && !pred->pat_off);
     size_t len = 0;
     if (need_span) {
-        len = fn_span(callee, pred->scan_max ? pred->scan_max : 0x4000, isa);
-        if (pred->pat && pred->plen > len)
-            len = pred->plen;
+        size_t scan = pred->scan_max ? pred->scan_max : 0x4000;
+        len = fn_span(callee, scan, isa);
+        if (!len)
+            len = clamp(callee, scan);
         if (pred->size_min && len < pred->size_min)
             return 0;
         if (pred->size_max && len > pred->size_max)
             return 0;
     }
     if (pred->prologue) {
-        int is = is_prologue(callee, 16, isa);
+        size_t avail = clamp(callee, 48);
+        int is = avail ? is_prologue(callee, avail, isa) : 0;
         if (pred->prologue > 0 && !is)
             return 0;
         if (pred->prologue < 0 && is)
@@ -724,6 +710,8 @@ static int pred_ok(void *callee, gpwn_isa isa, const gpwn_fn_pred *pred) {
         const uint8_t *p = (const uint8_t *)callee;
         int fixed = pred->pat_entry ? 1 : (pred->pat_off ? 1 : 0);
         size_t off = pred->pat_entry ? 0 : pred->pat_off;
+        if (!fixed && pred->plen > len)
+            return 0;
         if (fixed) {
             size_t need = clamp(callee, off + pred->plen);
             if (need >= off + pred->plen) {

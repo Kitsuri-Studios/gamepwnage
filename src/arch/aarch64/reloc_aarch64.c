@@ -14,8 +14,16 @@
 #include <stdbool.h>
 
 #include "reloc.h"
+#include "mem.h"
 
 #if defined(__aarch64__)
+
+#define A64_MAX_INSNS 64
+
+typedef struct {
+    uintptr_t src;
+    size_t rel;
+} a64_label;
 
 static int32_t sx(int32_t v, int bits)
 {
@@ -25,18 +33,22 @@ static int32_t sx(int32_t v, int bits)
 
 static bool emit_u32(uint8_t *out, size_t cap, size_t *len, uint32_t v)
 {
-    if (*len + 4 > cap)
-        return false;
-    memcpy(out + *len, &v, 4);
+    if (out) {
+        if (*len + 4 > cap)
+            return false;
+        memcpy(out + *len, &v, 4);
+    }
     *len += 4;
     return true;
 }
 
 static bool emit_u64(uint8_t *out, size_t cap, size_t *len, uint64_t v)
 {
-    if (*len + 8 > cap)
-        return false;
-    memcpy(out + *len, &v, 8);
+    if (out) {
+        if (*len + 8 > cap)
+            return false;
+        memcpy(out + *len, &v, 8);
+    }
     *len += 8;
     return true;
 }
@@ -44,10 +56,20 @@ static bool emit_u64(uint8_t *out, size_t cap, size_t *len, uint64_t v)
 
 static bool emit_ldr64_br(uint8_t *out, size_t cap, size_t *len, uint64_t dst, int link)
 {
-    // LDR X17 [PC,#8] then BR X17 or BLR X17 with the absolute target
+    // a linked call returns onto a branch that skips the embedded target
+    if (link) {
+        if (!emit_u32(out, cap, len, 0x58000051u | (3u << 5)))
+            return false;
+        if (!emit_u32(out, cap, len, 0xd63f0220u))
+            return false;
+        if (!emit_u32(out, cap, len, 0x14000003u))
+            return false;
+        return emit_u64(out, cap, len, dst);
+    }
+    // LDR X17 [PC,#8] then BR X17 with the absolute target
     if (!emit_u32(out, cap, len, 0x58000051u | (2u << 5)))
         return false;
-    if (!emit_u32(out, cap, len, link ? 0xd63f0220u : 0xd61f0220u))
+    if (!emit_u32(out, cap, len, 0xd61f0220u))
         return false;
     return emit_u64(out, cap, len, dst);
 }
@@ -76,9 +98,11 @@ static bool emit_ldr32_imm(uint8_t *out, size_t cap, size_t *len, unsigned rt, u
 
 static bool emit_bytes(uint8_t *out, size_t cap, size_t *len, const void *p, size_t n)
 {
-    if (*len + n > cap)
-        return false;
-    memcpy(out + *len, p, n);
+    if (out) {
+        if (*len + n > cap)
+            return false;
+        memcpy(out + *len, p, n);
+    }
     *len += n;
     return true;
 }
@@ -115,6 +139,11 @@ static int pool_inside(uintptr_t addr, size_t n, uintptr_t base, size_t len)
     return addr >= base && addr + n <= base + len;
 }
 
+static int pool_overlaps(uintptr_t addr, size_t n, uintptr_t base, size_t len)
+{
+    return addr < base + len && addr + n > base;
+}
+
 static bool fetch_bytes(uintptr_t addr, uintptr_t src_vmaddr,
     const uint8_t *src, size_t src_len, void *dst, size_t n)
 {
@@ -122,8 +151,174 @@ static bool fetch_bytes(uintptr_t addr, uintptr_t src_vmaddr,
         memcpy(dst, src + (addr - src_vmaddr), n);
         return true;
     }
-    memcpy(dst, (const void *)addr, n);
-    return true;
+    return read_mem(dst, (void *)addr, n);
+}
+
+static uintptr_t a64_label_target(uintptr_t dst, uintptr_t src_vmaddr,
+    uintptr_t out_base, const a64_label *labels, size_t nlabels)
+{
+    size_t i;
+
+    if (dst < src_vmaddr)
+        return dst;
+    for (i = 0; i < nlabels; i++) {
+        if (labels[i].src == dst)
+            return out_base + labels[i].rel;
+    }
+    return dst;
+}
+
+static bool a64_emit_one(uint8_t *out, size_t cap, size_t *len,
+    uintptr_t out_base, uintptr_t pc, uint32_t inst, uintptr_t src_vmaddr,
+    const uint8_t *s, size_t want_len, const a64_label *labels, size_t nlabels)
+{
+    // B / BL 26 bit signed word offset
+    if ((inst & 0x7c000000u) == 0x14000000u) {
+        int64_t imm = (int64_t)sx(inst & 0x03ffffff, 26) << 2;
+        uintptr_t dst = pc + (uintptr_t)imm;
+        int link = (inst & 0x80000000u) != 0;
+        dst = a64_label_target(dst, src_vmaddr, out_base, labels, nlabels);
+        return emit_ldr64_br(out, cap, len, dst, link);
+    }
+
+    // B.cond 19 bit signed offset
+    if ((inst & 0xff000010u) == 0x54000000u) {
+        int64_t imm = (int64_t)sx((inst >> 5) & 0x7ffff, 19) << 2;
+        uintptr_t dst = pc + (uintptr_t)imm;
+        unsigned cond = inst & 0xf;
+        dst = a64_label_target(dst, src_vmaddr, out_base, labels, nlabels);
+        if (!emit_u32(out, cap, len, 0x54000040u | cond | (2 << 5)))
+            return false;
+        if (!emit_u32(out, cap, len, 0x14000005u))
+            return false;
+        return emit_ldr64_br(out, cap, len, dst, 0);
+    }
+
+    // CBZ / CBNZ 19 bit signed offset
+    if ((inst & 0x7e000000u) == 0x34000000u) {
+        int64_t imm = (int64_t)sx((inst >> 5) & 0x7ffff, 19) << 2;
+        uintptr_t dst = pc + (uintptr_t)imm;
+        unsigned rt = inst & 0x1f;
+        uint32_t sf_op = inst & 0x81000000u;
+        dst = a64_label_target(dst, src_vmaddr, out_base, labels, nlabels);
+        if (!emit_u32(out, cap, len, 0x34000040u | sf_op | (rt) | (2 << 5)))
+            return false;
+        if (!emit_u32(out, cap, len, 0x14000005u))
+            return false;
+        return emit_ldr64_br(out, cap, len, dst, 0);
+    }
+
+    // TBZ / TBNZ 14 bit signed offset
+    if ((inst & 0x7e000000u) == 0x36000000u) {
+        int64_t imm = (int64_t)sx((inst >> 5) & 0x3fff, 14) << 2;
+        uintptr_t dst = pc + (uintptr_t)imm;
+        unsigned rt = inst & 0x1f;
+        unsigned bit = ((inst >> 19) & 0x1f) | ((inst >> 26) & 0x20);
+        uint32_t op = inst & 0x01000000u;
+        dst = a64_label_target(dst, src_vmaddr, out_base, labels, nlabels);
+        if (!emit_u32(out, cap, len,
+                0x36000040u | op | (rt) | ((bit & 0x1f) << 19) | (((bit >> 5) & 1) << 31) | (2 << 5)))
+            return false;
+        if (!emit_u32(out, cap, len, 0x14000005u))
+            return false;
+        return emit_ldr64_br(out, cap, len, dst, 0);
+    }
+
+    // ADR 21 bit signed byte offset into Rd
+    if ((inst & 0x9f000000u) == 0x10000000u) {
+        unsigned rd = inst & 0x1f;
+        int64_t imm = ((int64_t)((inst >> 29) & 3) | ((int64_t)((inst >> 5) & 0x7ffff) << 2));
+        imm = sx((int32_t)imm, 21);
+        uintptr_t dst = pc + (uintptr_t)imm;
+        return emit_ldr64_imm(out, cap, len, rd, dst);
+    }
+
+    // ADRP page number into Rd 4K pages signed 21 bit
+    if ((inst & 0x9f000000u) == 0x90000000u) {
+        unsigned rd = inst & 0x1f;
+        int64_t immhi = (inst >> 5) & 0x7ffff;
+        int64_t immlo = (inst >> 29) & 3;
+        int64_t imm = sx((int32_t)((immhi << 2) | immlo), 21) << 12;
+        uintptr_t dst = (pc & ~0xfffull) + (uintptr_t)imm;
+        return emit_ldr64_imm(out, cap, len, rd, dst);
+    }
+
+    // LDR / LDRSW literal 19 bit signed word offset
+    if ((inst & 0x3f000000u) == 0x18000000u) {
+        unsigned rt = inst & 0x1f;
+        int64_t imm = (int64_t)sx((inst >> 5) & 0x7ffff, 19) << 2;
+        uintptr_t addr = pc + (uintptr_t)imm;
+        unsigned opc = (inst >> 30) & 3;
+        size_t n = (opc == 1) ? 8 : 4;
+        if (opc == 3)
+            return emit_u32(out, cap, len, 0xd503201fu);
+        if (rt == 31 && opc == 2)
+            return emit_u32(out, cap, len, 0xd503201fu);
+        if (!pool_overlaps(addr, n, src_vmaddr, want_len)) {
+            int kind = opc == 0 ? 0 : opc == 1 ? 1 : 2;
+            return emit_ldr_abs_reload(out, cap, len, rt, addr, kind);
+        }
+        if (opc == 0) {
+            uint32_t v = 0;
+            if (out && !fetch_bytes(addr, src_vmaddr, s, want_len, &v, 4))
+                return false;
+            return emit_ldr32_imm(out, cap, len, rt, v);
+        }
+        if (opc == 1) {
+            uint64_t v = 0;
+            if (out && !fetch_bytes(addr, src_vmaddr, s, want_len, &v, 8))
+                return false;
+            return emit_ldr64_imm(out, cap, len, rt, v);
+        }
+        {
+            int32_t v = 0;
+            uint32_t sxtw = 0x93407c00u | ((rt & 31u) << 5) | (rt & 31u);
+            if (out && !fetch_bytes(addr, src_vmaddr, s, want_len, &v, 4))
+                return false;
+            if (!emit_ldr32_imm(out, cap, len, rt, (uint32_t)v))
+                return false;
+            return emit_u32(out, cap, len, sxtw);
+        }
+    }
+
+    // LDR S/D/Q literal floating point or SIMD
+    if ((inst & 0x3f000000u) == 0x1c000000u) {
+        unsigned rt = inst & 0x1f;
+        int64_t imm = (int64_t)sx((inst >> 5) & 0x7ffff, 19) << 2;
+        uintptr_t addr = pc + (uintptr_t)imm;
+        unsigned opc = (inst >> 30) & 3;
+        size_t n = opc == 0 ? 4 : opc == 1 ? 8 : 16;
+        if (opc > 2)
+            return false;
+        if (!pool_overlaps(addr, n, src_vmaddr, want_len))
+            return emit_ldr_abs_reload(out, cap, len, rt, addr, 3 + (int)opc);
+        {
+            uint8_t v[16] = {0};
+            uint32_t ldr = 0x1c000000u | ((opc & 3u) << 30) | (rt & 31u) | (2u << 5);
+            if (out && !fetch_bytes(addr, src_vmaddr, s, want_len, v, n))
+                return false;
+            if (n == 4) {
+                if (!emit_u32(out, cap, len, ldr) ||
+                    !emit_u32(out, cap, len, 0x14000002u) ||
+                    !emit_bytes(out, cap, len, v, 4))
+                    return false;
+            } else if (n == 8) {
+                if (!emit_u32(out, cap, len, ldr) ||
+                    !emit_u32(out, cap, len, 0x14000003u) ||
+                    !emit_bytes(out, cap, len, v, 8))
+                    return false;
+            } else {
+                if (!emit_u32(out, cap, len, ldr) ||
+                    !emit_u32(out, cap, len, 0x14000005u) ||
+                    !emit_bytes(out, cap, len, v, 16))
+                    return false;
+            }
+            return true;
+        }
+    }
+
+    // non PC relative insn copy as is
+    return emit_u32(out, cap, len, inst);
 }
 
 GPWNAPI bool reloc_aarch64(uintptr_t src_vmaddr, const void *src, size_t want_len,
@@ -132,197 +327,78 @@ GPWNAPI bool reloc_aarch64(uintptr_t src_vmaddr, const void *src, size_t want_le
     // rewrite PC relative insns so they still work from the trampoline
     if (!src || !out || !res || want_len < 4 || out_cap < 16)
         return false;
+    if (src_vmaddr & 3)
+        return false;
     size_t len = 0;
     size_t i = 0;
+    size_t nlabels = 0;
     const uint8_t *s = (const uint8_t *)src;
+    a64_label labels[A64_MAX_INSNS];
+    size_t code_len = want_len;
 
-    while (i + 4 <= want_len) {
+    // a forward literal load marks the first stolen byte that is data
+    while (i + 4 <= code_len) {
         uint32_t inst;
         memcpy(&inst, s + i, 4);
         uintptr_t pc = src_vmaddr + i;
+        uintptr_t addr = 0;
+        int literal = 0;
 
-        // B / BL 26 bit signed word offset
-        if ((inst & 0x7c000000u) == 0x14000000u) {
-            int64_t imm = (int64_t)sx(inst & 0x03ffffff, 26) << 2;
-            uintptr_t dst = pc + (uintptr_t)imm;
-            int link = (inst & 0x80000000u) != 0;
-            if (!emit_ldr64_br(out, out_cap, &len, dst, link))
-                return false;
-            i += 4;
-            continue;
-        }
-
-        // B.cond 19 bit signed offset
-        if ((inst & 0xff000010u) == 0x54000000u) {
-            int64_t imm = (int64_t)sx((inst >> 5) & 0x7ffff, 19) << 2;
-            uintptr_t dst = pc + (uintptr_t)imm;
-            unsigned cond = inst & 0xf;
-            if (!emit_u32(out, out_cap, &len, 0x54000040u | cond | (2 << 5)))
-                return false;
-            if (!emit_u32(out, out_cap, &len, 0x14000005u))
-                return false;
-            if (!emit_ldr64_br(out, out_cap, &len, dst, 0))
-                return false;
-            i += 4;
-            continue;
-        }
-
-        // CBZ / CBNZ 19 bit signed offset
-        if ((inst & 0x7e000000u) == 0x34000000u) {
-            int64_t imm = (int64_t)sx((inst >> 5) & 0x7ffff, 19) << 2;
-            uintptr_t dst = pc + (uintptr_t)imm;
-            unsigned rt = inst & 0x1f;
-            uint32_t sf_op = inst & 0x81000000u;
-            if (!emit_u32(out, out_cap, &len, 0x34000040u | sf_op | (rt) | (2 << 5)))
-                return false;
-            if (!emit_u32(out, out_cap, &len, 0x14000005u))
-                return false;
-            if (!emit_ldr64_br(out, out_cap, &len, dst, 0))
-                return false;
-            i += 4;
-            continue;
-        }
-
-        // TBZ / TBNZ 14 bit signed offset
-        if ((inst & 0x7e000000u) == 0x36000000u) {
-            int64_t imm = (int64_t)sx((inst >> 5) & 0x3fff, 14) << 2;
-            uintptr_t dst = pc + (uintptr_t)imm;
-            unsigned rt = inst & 0x1f;
-            unsigned bit = ((inst >> 19) & 0x1f) | ((inst >> 26) & 0x20);
-            uint32_t op = inst & 0x01000000u;
-            if (!emit_u32(out, out_cap, &len,
-                    0x36000040u | op | (rt) | ((bit & 0x1f) << 19) | (((bit >> 5) & 1) << 31) | (2 << 5)))
-                return false;
-            if (!emit_u32(out, out_cap, &len, 0x14000005u))
-                return false;
-            if (!emit_ldr64_br(out, out_cap, &len, dst, 0))
-                return false;
-            i += 4;
-            continue;
-        }
-
-        // ADR 21 bit signed byte offset into Rd
-        if ((inst & 0x9f000000u) == 0x10000000u) {
-            unsigned rd = inst & 0x1f;
-            int64_t imm = ((int64_t)((inst >> 29) & 3) | ((int64_t)((inst >> 5) & 0x7ffff) << 2));
-            imm = sx((int32_t)imm, 21);
-            uintptr_t dst = pc + (uintptr_t)imm;
-            if (!emit_ldr64_imm(out, out_cap, &len, rd, dst))
-                return false;
-            i += 4;
-            continue;
-        }
-
-        // ADRP page number into Rd 4K pages signed 21 bit
-        if ((inst & 0x9f000000u) == 0x90000000u) {
-            unsigned rd = inst & 0x1f;
-            int64_t immhi = (inst >> 5) & 0x7ffff;
-            int64_t immlo = (inst >> 29) & 3;
-            int64_t imm = sx((int32_t)((immhi << 2) | immlo), 21) << 12;
-            uintptr_t dst = (pc & ~0xfffull) + (uintptr_t)imm;
-            if (!emit_ldr64_imm(out, out_cap, &len, rd, dst))
-                return false;
-            i += 4;
-            continue;
-        }
-
-        // LDR / LDRSW literal 19 bit signed word offset
         if ((inst & 0x3f000000u) == 0x18000000u) {
-            unsigned rt = inst & 0x1f;
-            int64_t imm = (int64_t)sx((inst >> 5) & 0x7ffff, 19) << 2;
-            uintptr_t addr = pc + (uintptr_t)imm;
             unsigned opc = (inst >> 30) & 3;
-            size_t n = (opc == 1) ? 8 : 4;
-            // PRFM literal becomes NOP here
-            if (opc == 3) {
-                if (!emit_u32(out, out_cap, &len, 0xd503201fu))
-                    return false;
-                i += 4;
-                continue;
+            if (opc < 3 && !((inst & 0x1f) == 31 && opc == 2)) {
+                addr = pc + (uintptr_t)((int64_t)sx((inst >> 5) & 0x7ffff, 19) << 2);
+                literal = 1;
             }
-            if (rt == 31 && opc == 2) {
-                if (!emit_u32(out, out_cap, &len, 0xd503201fu))
-                    return false;
-                i += 4;
-                continue;
+        } else if ((inst & 0x3f000000u) == 0x1c000000u) {
+            if (((inst >> 30) & 3) < 3) {
+                addr = pc + (uintptr_t)((int64_t)sx((inst >> 5) & 0x7ffff, 19) << 2);
+                literal = 1;
             }
-            if (!pool_inside(addr, n, src_vmaddr, want_len)) {
-                int kind = opc == 0 ? 0 : opc == 1 ? 1 : 2;
-                if (!emit_ldr_abs_reload(out, out_cap, &len, rt, addr, kind))
-                    return false;
-            } else if (opc == 0) {
-                uint32_t v = 0;
-                if (!fetch_bytes(addr, src_vmaddr, s, want_len, &v, 4))
-                    return false;
-                if (!emit_ldr32_imm(out, out_cap, &len, rt, v))
-                    return false;
-            } else if (opc == 1) {
-                uint64_t v = 0;
-                if (!fetch_bytes(addr, src_vmaddr, s, want_len, &v, 8))
-                    return false;
-                if (!emit_ldr64_imm(out, out_cap, &len, rt, v))
-                    return false;
-            } else {
-                int32_t v = 0;
-                if (!fetch_bytes(addr, src_vmaddr, s, want_len, &v, 4))
-                    return false;
-                if (!emit_ldr32_imm(out, out_cap, &len, rt, (uint32_t)v))
-                    return false;
-                uint32_t sxtw = 0x93407c00u | ((rt & 31u) << 5) | (rt & 31u);
-                if (!emit_u32(out, out_cap, &len, sxtw))
-                    return false;
-            }
-            i += 4;
-            continue;
         }
-
-        // LDR S/D/Q literal floating point or SIMD
-        if ((inst & 0x3f000000u) == 0x1c000000u) {
-            unsigned rt = inst & 0x1f;
-            int64_t imm = (int64_t)sx((inst >> 5) & 0x7ffff, 19) << 2;
-            uintptr_t addr = pc + (uintptr_t)imm;
-            unsigned opc = (inst >> 30) & 3;
-            if (opc > 2)
-                return false;
-            size_t n = opc == 0 ? 4 : opc == 1 ? 8 : 16;
-            if (!pool_inside(addr, n, src_vmaddr, want_len)) {
-                if (!emit_ldr_abs_reload(out, out_cap, &len, rt, addr, 3 + (int)opc))
-                    return false;
-            } else {
-                uint8_t v[16] = {0};
-                if (!fetch_bytes(addr, src_vmaddr, s, want_len, v, n))
-                    return false;
-                uint32_t ldr = 0x1c000000u | ((opc & 3u) << 30) | (rt & 31u) | (2u << 5);
-                if (n == 4) {
-                    if (!emit_u32(out, out_cap, &len, ldr) ||
-                        !emit_u32(out, out_cap, &len, 0x14000002u) ||
-                        !emit_bytes(out, out_cap, &len, v, 4))
-                        return false;
-                } else if (n == 8) {
-                    if (!emit_u32(out, out_cap, &len, ldr) ||
-                        !emit_u32(out, out_cap, &len, 0x14000003u) ||
-                        !emit_bytes(out, out_cap, &len, v, 8))
-                        return false;
-                } else {
-                    if (!emit_u32(out, out_cap, &len, ldr) ||
-                        !emit_u32(out, out_cap, &len, 0x14000005u) ||
-                        !emit_bytes(out, out_cap, &len, v, 16))
-                        return false;
-                }
-            }
-            i += 4;
-            continue;
+        if (literal && addr > pc && addr >= src_vmaddr
+                && addr < src_vmaddr + want_len) {
+            size_t off = (size_t)(addr - src_vmaddr);
+            if (off < code_len)
+                code_len = off;
         }
-
-        // non PC relative insn copy as is
-        if (!emit_u32(out, out_cap, &len, inst))
-            return false;
         i += 4;
     }
 
-    res->orig_size = i;
+    // first pass sizes the relocated code; the label map makes intra-range
+    // branches land on the relocated copy instead of the patched original
+    i = 0;
+    while (i < code_len) {
+        uint32_t inst;
+        if (i + 4 > code_len)
+            return false;
+        if (nlabels >= A64_MAX_INSNS)
+            return false;
+        memcpy(&inst, s + i, 4);
+        labels[nlabels].src = src_vmaddr + i;
+        labels[nlabels].rel = len;
+        nlabels++;
+        if (!a64_emit_one(0, 0, &len, (uintptr_t)out, src_vmaddr + i,
+                inst, src_vmaddr, s, want_len, 0, 0))
+            return false;
+        i += 4;
+    }
+    if (!nlabels)
+        return false;
+
+    len = 0;
+    for (size_t k = 0; k < nlabels; k++) {
+        uint32_t inst;
+        size_t off = (size_t)(labels[k].src - src_vmaddr);
+        memcpy(&inst, s + off, 4);
+        if (!a64_emit_one(out, out_cap, &len, (uintptr_t)out,
+                labels[k].src, inst, src_vmaddr, s, want_len, labels, nlabels))
+            return false;
+    }
+
+    res->orig_size = want_len;
     res->reloc_size = len;
-    return i > 0;
+    return true;
 }
 
 // LDR X17 / BR X17 jump back to the insn after the stolen range

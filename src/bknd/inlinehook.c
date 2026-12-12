@@ -178,8 +178,9 @@ static inline size_t x86_instruction_length(const uint8_t *code, size_t max_len,
 #endif
 
 static void fail_handle(hook_handle *handle, size_t page_size) {
-    if (handle->trampoline_addr && handle->trampoline_addr != MAP_FAILED)
+    if (handle->trampoline_addr && handle->trampoline_addr != MAP_FAILED) {
         munmap(handle->trampoline_addr, page_size);
+    }
     free(handle);
 }
 
@@ -717,8 +718,10 @@ GPWNAPI bool rm_hook(hook_handle *handle) {
             return 0;
         }
     }
-    if (handle->trampoline_addr)
-        munmap(handle->trampoline_addr, sysconf(_SC_PAGESIZE));
+    if (handle->trampoline_addr) {
+        size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+        munmap(handle->trampoline_addr, ps);
+    }
     free(handle);
     return 1;
 }

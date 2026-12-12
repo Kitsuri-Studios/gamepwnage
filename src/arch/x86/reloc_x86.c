@@ -254,7 +254,7 @@ GPWNAPI size_t x86d_decode(const uint8_t *code, size_t max_len,
 			if (mod == 0 && base == 5) {
 				d->disp_off = (int)offset;
 				d->disp_size = 4;
-				d->rip_rel = is_64bit ? 1 : 0;
+				d->rip_rel = 0;
 				offset += 4;
 			} else if (mod == 1) {
 				d->disp_off = (int)offset;

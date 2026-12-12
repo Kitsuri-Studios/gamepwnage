@@ -25,6 +25,9 @@
 #include <errno.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/syscall.h>
 
 #if !defined(__linux__)
 
@@ -62,15 +65,66 @@ struct gpwn_sig_slot {
 static struct gpwn_sig_slot g_slots[GPWN_SIG_SLOTS];
 volatile int gpwn_sig_probe_active = 0;
 
+static void raise_default(int sig)
+{
+	struct sigaction dfl;
+	sigset_t set;
+	pid_t pid = getpid();
+	pid_t tid = getpid();
+
+	memset(&dfl, 0, sizeof(dfl));
+	dfl.sa_handler = SIG_DFL;
+	sigemptyset(&dfl.sa_mask);
+	if (sigaction(sig, &dfl, NULL) != 0)
+		return;
+	sigemptyset(&set);
+	sigaddset(&set, sig);
+	if (sigprocmask(SIG_UNBLOCK, &set, NULL) != 0)
+		return;
+#if defined(__NR_gettid)
+	tid = (pid_t)syscall(__NR_gettid);
+#endif
+#if defined(SYS_tgkill)
+	syscall(SYS_tgkill, pid, tid, sig);
+#else
+	raise(sig);
+#endif
+}
+
+static void chain_previous(int sig, siginfo_t *info, void *ucontext, const struct sigaction *old)
+{
+	if (old->sa_flags & SA_SIGINFO) {
+		if (old->sa_sigaction)
+			old->sa_sigaction(sig, info, ucontext);
+		else
+			raise_default(sig);
+		return;
+	}
+	if (old->sa_handler == SIG_IGN)
+		return;
+	if (old->sa_handler == SIG_DFL || !old->sa_handler) {
+		raise_default(sig);
+		return;
+	}
+	old->sa_handler(sig);
+}
+
 static void sig_dispatch(int sig, siginfo_t *info, void *ucontext)
 {
+	struct gpwn_sig_slot *slot;
 	gpwn_sig_handler_t h;
+	struct sigaction old;
 
 	if (sig < 0 || sig >= GPWN_SIG_SLOTS)
 		return;
-	h = g_slots[sig].handler;
-	if (h)
+	slot = &g_slots[sig];
+	h = __atomic_load_n(&slot->handler, __ATOMIC_ACQUIRE);
+	if (h) {
 		h(sig, info, ucontext);
+		return;
+	}
+	old = slot->old;
+	chain_previous(sig, info, ucontext, &old);
 }
 
 GPWNAPI int signal_hook(int signum, gpwn_sig_handler_t handler)
@@ -86,9 +140,13 @@ GPWNAPI int signal_hook(int signum, gpwn_sig_handler_t handler)
 	sa.sa_sigaction = sig_dispatch;
 	sa.sa_flags = SA_SIGINFO | SA_RESTART;
 	sigemptyset(&sa.sa_mask);
-	if (sigaction(signum, &sa, &g_slots[signum].old) != 0)
+
+	__atomic_store_n(&g_slots[signum].handler, handler, __ATOMIC_RELEASE);
+	if (sigaction(signum, &sa, &g_slots[signum].old) != 0) {
+		__atomic_store_n(&g_slots[signum].handler, (gpwn_sig_handler_t)0,
+			__ATOMIC_RELEASE);
 		return 0;
-	g_slots[signum].handler = handler;
+	}
 	g_slots[signum].hooked = 1;
 	return 1;
 }
@@ -101,14 +159,14 @@ GPWNAPI int signal_unhook(int signum)
 		return 0;
 	if (sigaction(signum, &g_slots[signum].old, NULL) != 0)
 		return 0;
-	g_slots[signum].handler = 0;
+	__atomic_store_n(&g_slots[signum].handler, (gpwn_sig_handler_t)0,
+		__ATOMIC_RELEASE);
 	g_slots[signum].hooked = 0;
-	memset(&g_slots[signum].old, 0, sizeof(g_slots[signum].old));
 	return 1;
 }
 
-static sigjmp_buf g_probe_jmp;
-static volatile int g_probe_hit;
+static _Thread_local sigjmp_buf g_probe_jmp;
+static _Thread_local volatile int g_probe_hit;
 
 static void probe_sigill(int sig, siginfo_t *info, void *ucontext)
 {

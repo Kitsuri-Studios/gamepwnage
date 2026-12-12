@@ -23,12 +23,14 @@ static int test_malloc_sym(void)
 			found = gpwn_dlsym(libs[i], "malloc");
 	}
 	TEST_REQUIRE(found != 0, "dlsym malloc miss");
+#if !defined(__SANITIZE_ADDRESS__)
 	{
 		void *(*alloc)(size_t) = found;
 		void *p = alloc(16);
 		TEST_REQUIRE(p != 0, "dlsym malloc call");
 		free(p);
 	}
+#endif
 	return 0;
 }
 

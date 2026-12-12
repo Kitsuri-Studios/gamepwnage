@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include <stddef.h>
+
 
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -27,6 +29,13 @@
 #ifndef GPWN_BKND
 #define GPWN_BKND
 #endif
+
+#if defined(__SANITIZE_ADDRESS__)
+extern void *__asan_region_is_poisoned(void *beg, size_t size);
+#define GPWN_ASAN_POISONED(p, n) (__asan_region_is_poisoned((void *)(p), (n)) != 0)
+#else
+#define GPWN_ASAN_POISONED(p, n) 0
+#endif
 #else
 #ifndef GPWN_BKND
 #define GPWN_BKND static
@@ -44,6 +53,13 @@ GPWNAPI void gpwn_log(const char *fmt, ...);
 
 #ifndef GPWN_BKND
 #define GPWN_BKND
+#endif
+
+#if defined(__SANITIZE_ADDRESS__)
+extern void *__asan_region_is_poisoned(void *beg, size_t size);
+#define GPWN_ASAN_POISONED(p, n) (__asan_region_is_poisoned((void *)(p), (n)) != 0)
+#else
+#define GPWN_ASAN_POISONED(p, n) 0
 #endif
 
 #if defined(__ANDROID__)

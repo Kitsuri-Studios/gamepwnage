@@ -15,16 +15,61 @@
 #include <sys/mman.h>
 #include "proc.h"
 #include "memscan.h"
+static inline uint8_t hextonib(char hex);
 GPWN_BKND size_t parse_sigpattern(const char *in_pattern,
-    byte **sigbyte, byte **mask);
-GPWN_BKND size_t search_sigpattern4(uint32_t *data, size_t data_len,
-    uint32_t *sigbyte, uint32_t *mask, size_t sig_len);
+    byte **sigbyte, byte **mask) {
+    const char *p = in_pattern;
+    size_t cap;
+    size_t head = 0;
+
+    if (!in_pattern || !sigbyte || !mask)
+        return (size_t)-1;
+    cap = (strlen(in_pattern) / 2) + 2;
+    *sigbyte = calloc(cap, 1);
+    *mask = calloc(cap, 1);
+    if (!*sigbyte || !*mask) {
+        free(*sigbyte);
+        free(*mask);
+        return (size_t)-1;
+    }
+    while (*p) {
+        int hi;
+        int lo;
+        if (isspace((unsigned char)*p)) {
+            p++;
+            continue;
+        }
+        if (p[0] == '?' && (!p[1] || isspace((unsigned char)p[1]))) {
+            head++;
+            p++;
+            continue;
+        }
+        if (p[1] == '\0' || isspace((unsigned char)p[1]))
+            goto bad;
+        hi = p[0] == '?' ? 0 : isxdigit((unsigned char)p[0]) ? hextonib(p[0]) : -1;
+        lo = p[1] == '?' ? 0 : isxdigit((unsigned char)p[1]) ? hextonib(p[1]) : -1;
+        if (hi < 0 || lo < 0)
+            goto bad;
+        (*sigbyte)[head] = (byte)((hi << 4) | lo);
+        (*mask)[head] = (byte)((p[0] == '?' ? 0 : 0xf0) | (p[1] == '?' ? 0 : 0x0f));
+        head++;
+        p += 2;
+    }
+    return head;
+bad:
+    free(*sigbyte);
+    free(*mask);
+    return (size_t)-1;
+}
 GPWN_BKND size_t search_sigpattern_hybrid(byte *data, size_t data_len,
     byte *sigbyte, byte *mask, size_t sig_len, size_t block_size);
 GPWNAPI sigscan_handle *sigscan_setup(const char *signature_str,
     const char *libname, int flags) {
-    // callers paste ida style sigs. parse them once into bytes and a mask.
-    sigscan_handle *handle = malloc(sizeof(sigscan_handle));
+    sigscan_handle *handle;
+
+    if (!signature_str || !*signature_str)
+        return 0;
+    handle = malloc(sizeof(sigscan_handle));
     if(!handle) {
         GPWN_LOG("sigscan_setup() failed : "
             "malloc() couldn't allocate memory\n");
@@ -32,6 +77,11 @@ GPWNAPI sigscan_handle *sigscan_setup(const char *signature_str,
     }
     handle->flags = flags;
     handle->next = 0;
+    handle->cache = 0;
+    handle->done = 0;
+    handle->error = 0;
+    handle->done = 0;
+    handle->error = 0;
     if(libname)
         handle->libname = strdup(libname);
     else
@@ -50,7 +100,11 @@ GPWNAPI sigscan_handle *sigscan_setup(const char *signature_str,
 GPWNAPI sigscan_handle *sigscan_setup_raw(byte *sigbyte, byte *mask,
     size_t sig_size, const char *libname, int flags) {
     // raw path is for a caller that already split pattern and wildcards
-    sigscan_handle *handle = malloc(sizeof(sigscan_handle));
+    sigscan_handle *handle;
+
+    if (!sigbyte || !mask || !sig_size)
+        return 0;
+    handle = malloc(sizeof(sigscan_handle));
     if(!handle) {
         GPWN_LOG("sigscan_setup_raw() failed : "
             "malloc() couldn't allocate memory\n");
@@ -58,6 +112,11 @@ GPWNAPI sigscan_handle *sigscan_setup_raw(byte *sigbyte, byte *mask,
     }
     handle->flags = flags;
     handle->next = 0;
+    handle->cache = 0;
+    handle->done = 0;
+    handle->error = 0;
+    handle->done = 0;
+    handle->error = 0;
     if(libname)
         handle->libname = strdup(libname);
     else
@@ -91,17 +150,34 @@ GPWNAPI sigscan_handle *sigscan_setup_raw(byte *sigbyte, byte *mask,
     handle->sig_size = sig_size;
     return handle;
 }
+typedef struct {
+    proc_map *maps;
+    unsigned int count;
+    int loaded;
+} scan_cache;
+
 GPWNAPI void sigscan_cleanup(sigscan_handle *handle) {
     if(!handle)
         return;
     if(handle->libname)
         free(handle->libname);
+    if(handle->cache) {
+        scan_cache *cache = handle->cache;
+        free(cache->maps);
+        free(cache);
+    }
     free(handle->sig);
     free(handle->mask);
     free(handle);
 }
+
+GPWNAPI int sigscan_status(sigscan_handle *handle) {
+    if (!handle || handle->error)
+        return -1;
+    return handle->done ? 0 : 1;
+}
+
 GPWNAPI void *get_sigscan_result(sigscan_handle *handle) {
-    // one call returns one hit so the caller can stop without scanning the rest
     if(!handle || handle->next == (void*)-1)
         return (void*)-1;
     int required_prot = PROT_READ;
@@ -114,25 +190,43 @@ GPWNAPI void *get_sigscan_result(sigscan_handle *handle) {
         block_size = 4;
 #endif
     }
-    unsigned int map_count = get_proc_map_count(handle->libname);
-    if(!map_count) {
-        GPWN_LOG("get_sigscan_result() failed : "
-            "couldn't retrieve map_count.\n");
-        return (void*) -1;
+    scan_cache *cache = handle->cache;
+    if(!cache) {
+        cache = calloc(1, sizeof(scan_cache));
+        if(!cache) {
+            handle->error = 1;
+            return (void*) -1;
+        }
+        handle->cache = cache;
     }
-    proc_map *maps = calloc(map_count, sizeof(proc_map));
-    if(!maps) {
-        GPWN_LOG("get_sigscan_result() failed : "
-            "calloc() couldn't allocate memory\n");
-        return (void*) -1;
+    if(!cache->loaded) {
+        unsigned int map_count = get_proc_map_count(handle->libname);
+        if(!map_count) {
+            GPWN_LOG("get_sigscan_result() failed : "
+                "couldn't retrieve map_count.\n");
+            handle->error = 1;
+            return (void*) -1;
+        }
+        cache->maps = calloc(map_count, sizeof(proc_map));
+        if(!cache->maps) {
+            GPWN_LOG("get_sigscan_result() failed : "
+                "calloc() couldn't allocate memory\n");
+            handle->error = 1;
+            return (void*) -1;
+        }
+        cache->count = get_proc_map(handle->libname, cache->maps, map_count);
+        if(!cache->count) {
+            GPWN_LOG("get_sigscan_result() failed : "
+                "couldn't retrieve memory map.\n");
+            free(cache->maps);
+            cache->maps = 0;
+            handle->error = 1;
+            return (void*) -1;
+        }
+        cache->loaded = 1;
     }
-    map_count = get_proc_map(handle->libname, maps, map_count);
-    if(!map_count) {
-        GPWN_LOG("get_sigscan_result() failed : "
-            "couldn't retrieve memory map.\n");
-        free(maps);
-        return (void*) -1;
-    }
+    proc_map *maps = cache->maps;
+    unsigned int map_count = cache->count;
     // wrong prot faults or hits data the sig was never meant for
     for(unsigned int i = 0; i < map_count; i++) {
         size_t map_len = maps[i].end - maps[i].start;
@@ -164,16 +258,19 @@ GPWNAPI void *get_sigscan_result(sigscan_handle *handle) {
         } else {
             continue;
         }
+#if defined(__SANITIZE_ADDRESS__)
+        if (data_len > (1u << 20))
+            continue;
+#endif
         offset = search_sigpattern_hybrid(data, data_len,
             handle->sig, handle->mask, handle->sig_size, block_size);
         if(offset != (size_t)-1) {
             handle->next = data + offset + 1;
-            free(maps);
             return data + offset;
         }
     }
     handle->next = (void*)-1;
-    free(maps);
+    handle->done = 1;
     return (void*) -1;
 }
 static inline uint8_t hextonib(char hex) {
@@ -184,85 +281,6 @@ static inline uint8_t hextonib(char hex) {
     else if(hex >= 'A' && hex <= 'F')
         return hex - 'A' + 0xa;
     return 0;
-}
-GPWN_BKND size_t parse_sigpattern(const char *in_pattern,
-    byte **sigbyte, byte **mask) {
-    // ?? in the string is a wildcard. everything else must be a real hex byte.
-    size_t pat_len = strlen(in_pattern);
-    *sigbyte = malloc((pat_len / 2) + 1);
-    *mask    = malloc((pat_len / 2) + 1);
-    if(!*sigbyte || !*mask) {
-        free(*sigbyte);
-        free(*mask);
-        return (size_t)-1;
-    }
-    memset(*sigbyte, 0, (pat_len / 2) + 1);
-    memset(*mask,    0, (pat_len / 2) + 1);
-    size_t head   = 0;
-    int    nibble = 0;
-    for(size_t i = 0; i < pat_len; i++) {
-        char c = in_pattern[i];
-        if(c == ' ' || c == '\n') {
-            if(nibble) {
-                free(*sigbyte);
-                free(*mask);
-                return (size_t)-1;
-            }
-            continue;
-        }
-        if(c == '?') {
-            if(nibble) {
-                free(*sigbyte);
-                free(*mask);
-                return (size_t)-1;
-            }
-            if(i + 1 < pat_len && in_pattern[i + 1] == '?')
-                i++;
-            (*sigbyte)[head] = 0x00;
-            (*mask)[head]    = 0x00;
-            head++;
-            continue;
-        }
-        if(isxdigit((unsigned char)c)) {
-            if(!nibble) {
-                (*sigbyte)[head] |= hextonib(c) << 4;
-                (*mask)[head]    |= 0xf0;
-            } else {
-                (*sigbyte)[head] |= hextonib(c) & 0x0f;
-                (*mask)[head]    |= 0x0f;
-                head++;
-            }
-            nibble = !nibble;
-            continue;
-        }
-        free(*sigbyte);
-        free(*mask);
-        return (size_t)-1;
-    }
-    if(nibble) {
-        free(*sigbyte);
-        free(*mask);
-        return (size_t)-1;
-    }
-    return head;
-}
-GPWN_BKND size_t search_sigpattern4(uint32_t *data, size_t data_len,
-    uint32_t *sigbyte, uint32_t *mask, size_t sig_len) {
-    if(sig_len == 0 || data_len < sig_len)
-        return (size_t)-1;
-    if((sig_len & 3) || (data_len & 3))
-        return (size_t)-1;
-    data_len /= 4;
-    sig_len  /= 4;
-    for(size_t i = 0; i <= (data_len - sig_len); i++) {
-        for(size_t j = 0; j < sig_len; j++) {
-            if((data[i+j] & mask[j]) != (sigbyte[j] & mask[j]))
-                break;
-            if(j+1 == sig_len)
-                return i * 4;
-        }
-    }
-    return (size_t)-1;
 }
 #if defined(USING_AVX2)
 #include <immintrin.h>

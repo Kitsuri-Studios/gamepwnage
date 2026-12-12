@@ -19,6 +19,12 @@
 #endif
 
 #include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 #include "platform.h"
 #include "gpwn_signal.h"
 
@@ -42,11 +48,150 @@
 #define HWCAP_PACA (1ULL << 30)
 #endif
 
+#define GPWN_VA48_MASK 0x0000ffffffffffffull
+#define GPWN_VA52_MASK 0x000fffffffffffffull
+
 uintptr_t xpaci(uintptr_t x);
+
+static unsigned g_va_bits;
+
+static int hexval(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+static uintptr_t maps_max_end(void)
+{
+	char buf[4096];
+	size_t fill = 0;
+	uintptr_t max_end = 0;
+	int fd = open("/proc/self/maps", O_RDONLY);
+
+	if (fd < 0)
+		return 0;
+
+	for (;;) {
+		ssize_t n = read(fd, buf + fill, sizeof(buf) - fill - 1);
+		char *line;
+		char *next;
+
+		if (n <= 0)
+			break;
+		fill += (size_t)n;
+		buf[fill] = '\0';
+		line = buf;
+		while ((next = strchr(line, '\n')) != NULL) {
+			const char *p = line;
+			uintptr_t start = 0;
+			uintptr_t end = 0;
+			int d;
+
+			*next = '\0';
+			while ((d = hexval(*p)) >= 0) {
+				start = (start << 4) | (uintptr_t)d;
+				p++;
+			}
+			if (*p == '-') {
+				p++;
+				while ((d = hexval(*p)) >= 0) {
+					end = (end << 4) | (uintptr_t)d;
+					p++;
+				}
+				if (end > max_end)
+					max_end = end;
+			}
+			line = next + 1;
+		}
+		if (line > buf) {
+			size_t remain = fill - (size_t)(line - buf);
+
+			memmove(buf, line, remain);
+			fill = remain;
+		} else if (fill < sizeof(buf) - 1) {
+			/* keep the partial line for the next read */
+		} else {
+			fill = 0;
+		}
+	}
+	close(fd);
+	return max_end;
+}
+
+static int high_va_probe(void)
+{
+	static const uintptr_t hints[] = {
+		(uintptr_t)1 << 48,
+		(uintptr_t)1 << 49,
+		(uintptr_t)1 << 50,
+		(uintptr_t)1 << 51,
+	};
+	long page = sysconf(_SC_PAGESIZE);
+	size_t i;
+
+	if (page <= 0)
+		page = 4096;
+	for (i = 0; i < sizeof(hints) / sizeof(hints[0]); i++) {
+		int flags = MAP_PRIVATE | MAP_ANONYMOUS
+#ifdef MAP_NORESERVE
+			| MAP_NORESERVE
+#endif
+			;
+#if defined(SYS_mmap)
+		long r = syscall(SYS_mmap, (void *)hints[i], (size_t)page,
+			PROT_NONE, flags, -1, 0);
+		uintptr_t got;
+
+		if (r < 0 && r > -4096)
+			continue;
+		got = (uintptr_t)r;
+		syscall(SYS_munmap, (void *)got, (size_t)page);
+#else
+		void *p = mmap((void *)hints[i], (size_t)page, PROT_NONE,
+			flags, -1, 0);
+		uintptr_t got;
+
+		if (p == MAP_FAILED)
+			continue;
+		got = (uintptr_t)p;
+		munmap(p, (size_t)page);
+#endif
+		if (got >= ((uintptr_t)1 << 48))
+			return 1;
+	}
+	return 0;
+}
+
+static unsigned detect_va_bits(void)
+{
+	if (maps_max_end() > GPWN_VA48_MASK)
+		return 52;
+	if (high_va_probe())
+		return 52;
+	return 48;
+}
+
+static unsigned va_bits(void)
+{
+	unsigned bits = __atomic_load_n(&g_va_bits, __ATOMIC_ACQUIRE);
+
+	if (bits == 0) {
+		bits = detect_va_bits();
+		__atomic_store_n(&g_va_bits, bits, __ATOMIC_RELEASE);
+	}
+	return bits;
+}
 
 static uintptr_t va_canon(uintptr_t x)
 {
-	return x & 0x0000ffffffffffffull;
+	if (va_bits() >= 52)
+		return x & GPWN_VA52_MASK;
+	return x & GPWN_VA48_MASK;
 }
 
 static void try_xpaci(void)

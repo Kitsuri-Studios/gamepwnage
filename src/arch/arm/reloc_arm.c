@@ -118,7 +118,7 @@ static bool emit_thumb_blx_reg(relo_buf *b, unsigned rm)
 }
 
 
-static bool emit_thumb_tbb_pc(relo_buf *b, uint32_t table_base, unsigned rm,
+static bool emit_thumb_tbb_pc(relo_buf *b, uintptr_t pc, unsigned rm,
     int is_tbh)
 {
     unsigned s1 = 0;
@@ -129,6 +129,7 @@ static bool emit_thumb_tbb_pc(relo_buf *b, uint32_t table_base, unsigned rm,
         s2++;
     if (s1 > 7 || s2 > 7)
         return false;
+    uint32_t table_base = (uint32_t)(((pc - 4) & ~(uintptr_t)3) + 4);
     if (!rb_u16(b, (uint16_t)(0xb400 | (1u << s1) | (1u << s2))))
         return false;
     if (!emit_thumb_mov_imm32(b, s1, table_base))
@@ -136,25 +137,21 @@ static bool emit_thumb_tbb_pc(relo_buf *b, uint32_t table_base, unsigned rm,
     if (is_tbh) {
         if (!rb_u16(b, (uint16_t)(0xf830 | s1)))
             return false;
-        if (!rb_u16(b, (uint16_t)((s2 << 12) | (rm << 4) | 0x0020)))
+        if (!rb_u16(b, (uint16_t)((s2 << 12) | 0x10 | rm)))
             return false;
     } else {
         if (!rb_u16(b, (uint16_t)(0xf810 | s1)))
             return false;
-        if (!rb_u16(b, (uint16_t)((s2 << 12) | (rm << 4))))
+        if (!rb_u16(b, (uint16_t)((s2 << 12) | rm)))
             return false;
     }
     if (!rb_u16(b, (uint16_t)(0x0040 | (s2 << 3) | s2)))
         return false;
-    if (!rb_u16(b, (uint16_t)(0xeb00 | s2)))
+    if (!rb_u16(b, (uint16_t)(0x1800 | (s1 << 6) | (s2 << 3) | s2)))
         return false;
-    if (!rb_u16(b, (uint16_t)((s2 << 8) | s1)))
+    if (!rb_u16(b, (uint16_t)(0x3000 | (s2 << 8) | 1)))
         return false;
-    if (!rb_u16(b, (uint16_t)(0xf040 | s2)))
-        return false;
-    if (!rb_u16(b, (uint16_t)((s2 << 8) | 1)))
-        return false;
-    if (!rb_u16(b, (uint16_t)(0x4600 | (s2 << 3) | (12 & 7) | ((12 & 8) << 4))))
+    if (!rb_u16(b, (uint16_t)(0x4600 | (s2 << 3) | 4 | 0x80)))
         return false;
     if (!rb_u16(b, (uint16_t)(0xbc00 | (1u << s1) | (1u << s2))))
         return false;
@@ -206,10 +203,6 @@ static bool fetch_arm_bytes(uintptr_t addr, uintptr_t src_vmaddr,
 static bool reloc_thumb16(relo_buf *b, uintptr_t pc, uint16_t insn,
     uintptr_t src_vmaddr, const uint8_t *src, size_t src_len)
 {
-    // IT blocks are not relocated
-    if ((insn & 0xff00) == 0xbf00 && (insn & 0x000f) != 0)
-        return false;
-
     // LDR Rt [PC,#imm] literal
     if ((insn & 0xf800) == 0x4800) {
         unsigned rt = (insn >> 8) & 7;
@@ -303,12 +296,12 @@ static bool reloc_thumb32(relo_buf *b, uintptr_t pc, uint16_t hw1, uint16_t hw2,
     uintptr_t src_vmaddr, const uint8_t *src, size_t src_len)
 {
     // TBB / TBH [PC, Rm]
-    if ((hw1 & 0xfff0) == 0xe8d0 && ((hw2 & 0xffe0) == 0xf000 || (hw2 & 0xffe0) == 0xf800)) {
+    if ((hw1 & 0xfff0) == 0xe8d0 && ((hw2 & 0xfff0) == 0xf000 || (hw2 & 0xfff0) == 0xf010)) {
         unsigned rn = hw1 & 0xf;
         unsigned rm = hw2 & 0xf;
-        int is_tbh = ((hw2 & 0xffe0) == 0xf800);
+        int is_tbh = ((hw2 & 0xfff0) == 0xf010);
         if (rn == 15)
-            return emit_thumb_tbb_pc(b, (uint32_t)pc, rm, is_tbh);
+            return emit_thumb_tbb_pc(b, pc, rm, is_tbh);
         if (!rb_u16(b, hw1))
             return false;
         return rb_u16(b, hw2);
@@ -399,55 +392,70 @@ static bool reloc_thumb32(relo_buf *b, uintptr_t pc, uint16_t hw1, uint16_t hw2,
     return rb_u16(b, hw2);
 }
 
+static bool emit_a32_call(relo_buf *b, uint32_t dst)
+{
+    // LDR IP [PC,#4] ; BLX IP ; B over the literal ; literal
+    if (!rb_u32(b, 0xe59fc004u))
+        return false;
+    if (!rb_u32(b, 0xe12fff3cu))
+        return false;
+    if (!rb_u32(b, 0xea000000u))
+        return false;
+    return rb_u32(b, dst);
+}
+
+static bool emit_a32_b(relo_buf *b, uint32_t dst)
+{
+    // LDR IP [PC] ; BX IP ; literal
+    if (!rb_u32(b, 0xe59fc000u))
+        return false;
+    if (!rb_u32(b, 0xe12fff1cu))
+        return false;
+    return rb_u32(b, dst);
+}
+
+static bool emit_a32_cond_branch(relo_buf *b, unsigned cond, uint32_t dst,
+    int link)
+{
+    // taken path enters the literal load at word 2; the BL return lands on
+    // word 4 which skips the embedded literal
+    if (!rb_u32(b, ((uint32_t)cond << 28) | 0x0a000000u))
+        return false;
+    if (!rb_u32(b, 0xea000003u))
+        return false;
+    if (!rb_u32(b, 0xe59fc004u))
+        return false;
+    if (!rb_u32(b, link ? 0xe12fff3cu : 0xe12fff1cu))
+        return false;
+    if (!rb_u32(b, 0xea000000u))
+        return false;
+    return rb_u32(b, dst);
+}
+
 static bool reloc_a32(relo_buf *b, uintptr_t pc, uint32_t insn,
     uintptr_t src_vmaddr, const uint8_t *src, size_t src_len)
 {
     unsigned cond = (insn >> 28) & 0xf;
 
-    // B / BL 24 bit signed word offset  PC is +8 in A32
-    if ((insn & 0x0e000000) == 0x0a000000) {
-        int32_t imm = sign_extend((insn & 0x00ffffff) << 2, 26);
-        uintptr_t dst = pc + (uintptr_t)imm;
-        int link = (insn & 0x01000000) != 0;
-        if (cond != 0xe) {
-            // keep the condition then fall into an absolute B/BL
-            if (!rb_u32(b, (cond << 28) | 0x0a000000 | 1))
-                return false;
-            if (!rb_u32(b, link ? 0xea000003u : 0xea000002u))
-                return false;
-        }
-        if (link) {
-            // LDR IP [PC] ; BLX IP ; B over literal
-            if (!rb_u32(b, 0xe59fc000))
-                return false;
-            if (!rb_u32(b, 0xe12fff3c))
-                return false;
-            if (!rb_u32(b, 0xea000000))
-                return false;
-            return rb_u32(b, (uint32_t)dst);
-        }
-
-        // LDR IP [PC] ; BX IP ; literal
-        if (!rb_u32(b, 0xe59fc000))
-            return false;
-        if (!rb_u32(b, 0xe12fff1c))
-            return false;
-        return rb_u32(b, (uint32_t)dst);
+    // BLX immediate carries H in bit 24 and the Thumb state in target bit 0
+    if ((insn & 0xfe000000u) == 0xfa000000u) {
+        int32_t imm = sign_extend((insn & 0x00ffffffu) << 2, 26);
+        if (insn & (1u << 24))
+            imm += 2;
+        return emit_a32_call(b, (uint32_t)(pc + (uintptr_t)imm) | 1u);
     }
 
-    // BLX immediate to Thumb
-    if ((insn & 0xfe000000) == 0xfa000000) {
-        int32_t imm = sign_extend((insn & 0x00ffffff) << 2, 26);
-        if (insn & (1 << 24))
-            imm += 2;
-        uintptr_t dst = (pc + (uintptr_t)imm) | 1u;
-        if (!rb_u32(b, 0xe59fc000))
+    // B / BL 24 bit signed word offset  PC is +8 in A32
+    if ((insn & 0x0e000000u) == 0x0a000000u) {
+        int32_t imm = sign_extend((insn & 0x00ffffffu) << 2, 26);
+        uintptr_t dst = pc + (uintptr_t)imm;
+        int link = (insn & 0x01000000u) != 0;
+        if (cond == 0xf)
             return false;
-            if (!rb_u32(b, 0xe12fff3c))
-            return false;
-        if (!rb_u32(b, 0xea000000))
-            return false;
-        return rb_u32(b, (uint32_t)dst);
+        if (cond == 0xe)
+            return link ? emit_a32_call(b, (uint32_t)dst)
+                : emit_a32_b(b, (uint32_t)dst);
+        return emit_a32_cond_branch(b, cond, (uint32_t)dst, link);
     }
 
     // LDR / LDRB Rt [PC,#imm]
@@ -608,15 +616,10 @@ GPWNAPI size_t thumb_steal_len(const void *src, size_t min_len, size_t max_len)
             // IT block must steal the following predicated insns too
             if ((hw1 & 0xff00) == 0xbf00 && (hw1 & 0x0f) != 0) {
                 unsigned mask = hw1 & 0x0f;
-                unsigned n = 1;
-                if ((mask & 7) == 0)
-                    n = 3;
-                else if ((mask & 3) == 0)
-                    n = 2;
-                else if ((mask & 1) == 0)
-                    n = 1;
-                else
-                    n = 4;
+                unsigned ctz = 0;
+                while (((mask >> ctz) & 1u) == 0)
+                    ctz++;
+                unsigned n = 4 - ctz;
 
                 it_need = n;
                 i += 2;

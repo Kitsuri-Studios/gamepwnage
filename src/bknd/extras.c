@@ -132,9 +132,13 @@ static inline int radix_fixed(unsigned char *base, size_t n, size_t key_off,
 }
 
 GPWNAPI int radix_u64(void *base, size_t n, size_t stride, size_t key_off) {
+    if (!base && n >= 2)
+        return 0;
     if (n < 2)
         return 1;
-    if (!base || stride < key_off + sizeof(uint64_t) || stride > (size_t)-1 / n)
+    if (key_off > (size_t)-1 - sizeof(uint64_t))
+        return 0;
+    if (stride < key_off + sizeof(uint64_t) || stride > (size_t)-1 / n)
         return 0;
     if (stride == 16)
         return radix_fixed((unsigned char *)base, n, key_off, 16);
@@ -158,7 +162,6 @@ GPWNAPI unsigned cpu_count(void) {
 
 static unsigned g_big_cpu[GPWN_PARALLEL_MAX];
 static unsigned g_big_n;
-static int g_big_ready;
 
 static unsigned cpu_cap(unsigned cpu) {
     char path[96];
@@ -187,14 +190,11 @@ static unsigned cpu_cap(unsigned cpu) {
     return (unsigned)v;
 }
 
-static void big_init(void) {
+static void big_init_once(void) {
     typedef struct { unsigned cpu; unsigned cap; } gpwn_cpu_rank;
     gpwn_cpu_rank rank[256];
     long conf;
     unsigned n = 0;
-    if (g_big_ready)
-        return;
-    g_big_ready = 1;
     conf = sysconf(_SC_NPROCESSORS_CONF);
     if (conf < 1)
         conf = sysconf(_SC_NPROCESSORS_ONLN);
@@ -233,9 +233,11 @@ static void big_init(void) {
     }
 }
 
+static pthread_once_t g_big_once = PTHREAD_ONCE_INIT;
+
 static void pin_worker(unsigned id) {
     cpu_set_t set;
-    big_init();
+    pthread_once(&g_big_once, big_init_once);
     if (!g_big_n)
         return;
     CPU_ZERO(&set);
@@ -277,7 +279,6 @@ GPWNAPI int parallel_span(size_t n, unsigned nthreads,
     if (nthreads > n)
         nthreads = (unsigned)n;
     if (nthreads < 2) {
-        pin_worker(0);
         fn(arg, 0, n);
         return 1;
     }
@@ -297,10 +298,8 @@ GPWNAPI int parallel_span(size_t n, unsigned nthreads,
             break;
         live++;
     }
-    for (unsigned i = live; i < nthreads; i++) {
-        pin_worker(jobs[i].id);
+    for (unsigned i = live; i < nthreads; i++)
         fn(arg, jobs[i].begin, jobs[i].end);
-    }
     for (unsigned i = 0; i < live; i++)
         pthread_join(th[i], NULL);
     return 1;

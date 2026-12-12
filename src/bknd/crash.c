@@ -68,10 +68,9 @@ GPWNAPI int crash_is_active(void)
 
 #else
 
-extern volatile int gpwn_sig_probe_active;
-
 #define GPWN_CRASH_MAX_FRAMES 64
 #define GPWN_CRASH_PATH_MAX 512
+#define GPWN_CRASH_TEXT_MAX 256
 
 static const int g_crash_sigs[] = {
 	SIGSEGV,
@@ -91,11 +90,14 @@ struct gpwn_crash_state {
 	unsigned int flags;
 	gpwn_crash_callback_t cb;
 	char dump_path[GPWN_CRASH_PATH_MAX];
+	int dump_fd;
 	struct sigaction old[sizeof(g_crash_sigs) / sizeof(g_crash_sigs[0])];
+	size_t installed;
 	void *altstack_mem;
+	int altstack_active;
 };
 
-static struct gpwn_crash_state g_crash;
+static struct gpwn_crash_state g_crash = { .dump_fd = -1 };
 
 static int crash_sig_index(int sig)
 {
@@ -117,15 +119,50 @@ static pid_t get_tid(void)
 #endif
 }
 
-static void write_str(int fd, const char *s)
+static void write_all(int fd, const char *s, size_t n)
 {
-	size_t n;
+	while (n > 0) {
+		ssize_t w = write(fd, s, n);
 
-	if (fd < 0 || !s)
+		if (w > 0) {
+			s += w;
+			n -= (size_t)w;
+			continue;
+		}
+		if (w < 0 && errno == EINTR)
+			continue;
 		return;
-	n = strlen(s);
-	if (n)
-		(void)write(fd, s, n);
+	}
+}
+
+#define WRITE_LIT(fd, lit) write_all((fd), (lit), sizeof(lit) - 1)
+
+static size_t text_len(const char *s, size_t max)
+{
+	size_t n = 0;
+
+	while (n < max && s[n])
+		n++;
+	return n;
+}
+
+static void write_text(int fd, const char *s)
+{
+	if (s)
+		write_all(fd, s, text_len(s, GPWN_CRASH_TEXT_MAX));
+}
+
+static void write_uint(int fd, unsigned int v)
+{
+	char tmp[16];
+	size_t n = 0;
+
+	do {
+		tmp[n++] = (char)('0' + (v % 10u));
+		v /= 10u;
+	} while (v && n < sizeof(tmp));
+	while (n > 0)
+		write_all(fd, &tmp[--n], 1);
 }
 
 static void write_hex_ptr(int fd, uintptr_t v)
@@ -141,21 +178,25 @@ static void write_hex_ptr(int fd, uintptr_t v)
 	} while (v);
 	*--p = 'x';
 	*--p = '0';
-	write_str(fd, p);
+	write_all(fd, p, (size_t)(tmp + sizeof(tmp) - 1 - p));
 }
 
-static int open_dump_fd(void)
+static int open_dump_path(void)
 {
-	int fd = -1;
+	int fd;
 
-	if (g_crash.dump_path[0]) {
-		fd = open(g_crash.dump_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-		if (fd >= 0)
-			return fd;
-	}
-	if (gpwn_flog)
-		return fileno(gpwn_flog);
-	return STDERR_FILENO;
+	if (!g_crash.dump_path[0])
+		return -1;
+	do {
+		fd = open(g_crash.dump_path,
+			O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+	} while (fd < 0 && errno == EINTR);
+	return fd;
+}
+
+static int dump_target_fd(void)
+{
+	return g_crash.dump_fd >= 0 ? g_crash.dump_fd : STDERR_FILENO;
 }
 
 static const char *sig_name(int sig)
@@ -179,30 +220,19 @@ static void dump_stack_to_fd(int fd, ucontext_t *uc)
 	void *frames[GPWN_CRASH_MAX_FRAMES];
 	int n;
 	int i;
-	char line[384];
 
-	write_str(fd, "\n=== STACK ===\n");
+	WRITE_LIT(fd, "\n=== STACK ===\n");
 	if (uc)
-		n = backtrace_from_ucontext(uc, frames, GPWN_CRASH_MAX_FRAMES);
+		n = gpwn_backtrace_from_ucontext(uc, frames, GPWN_CRASH_MAX_FRAMES);
 	else
-		n = backtrace(frames, GPWN_CRASH_MAX_FRAMES);
+		n = gpwn_backtrace(frames, GPWN_CRASH_MAX_FRAMES);
 
 	for (i = 0; i < n; i++) {
-		if (format_frame(frames[i], line, sizeof(line))) {
-			write_str(fd, "  #");
-			{
-				char num[16];
-				snprintf(num, sizeof(num), "%d", i);
-				write_str(fd, num);
-			}
-			write_str(fd, ": ");
-			write_str(fd, line);
-			write_str(fd, "\n");
-		} else {
-			write_str(fd, "  #");
-			write_hex_ptr(fd, (uintptr_t)frames[i]);
-			write_str(fd, "\n");
-		}
+		WRITE_LIT(fd, "  #");
+		write_uint(fd, (unsigned int)i);
+		WRITE_LIT(fd, ": ");
+		write_hex_ptr(fd, (uintptr_t)frames[i]);
+		WRITE_LIT(fd, "\n");
 	}
 }
 
@@ -210,38 +240,61 @@ static void write_crash_body(int fd, int sig, siginfo_t *info, void *ucontext, c
 {
 	gpwn_crash_info ci;
 
-	memset(&ci, 0, sizeof(ci));
 	ci.signal = sig;
 	ci.code = info ? info->si_code : 0;
 	ci.fault_addr = info ? info->si_addr : 0;
 	ci.pid = (int)getpid();
 	ci.tid = (int)get_tid();
 
-	write_str(fd, "========================================\n");
-	write_str(fd, "       GPWN CRASH REPORT\n");
-	write_str(fd, "========================================\n");
+	WRITE_LIT(fd, "========================================\n");
+	WRITE_LIT(fd, "       GPWN CRASH REPORT\n");
+	WRITE_LIT(fd, "========================================\n");
 	if (reason) {
-		write_str(fd, "Reason: ");
-		write_str(fd, reason);
-		write_str(fd, "\n");
+		WRITE_LIT(fd, "Reason: ");
+		write_text(fd, reason);
+		WRITE_LIT(fd, "\n");
 	}
-	write_str(fd, "Signal: ");
-	write_str(fd, sig_name(sig));
-	write_str(fd, "\n");
-	write_str(fd, "Fault: ");
+	WRITE_LIT(fd, "Signal: ");
+	write_text(fd, sig_name(sig));
+	WRITE_LIT(fd, "\n");
+	WRITE_LIT(fd, "Fault: ");
 	write_hex_ptr(fd, (uintptr_t)ci.fault_addr);
-	write_str(fd, "\n");
-	{
-		char buf[64];
-		snprintf(buf, sizeof(buf), "Pid: %d Tid: %d\n", ci.pid, ci.tid);
-		write_str(fd, buf);
-	}
+	WRITE_LIT(fd, "\n");
+	WRITE_LIT(fd, "Pid: ");
+	write_uint(fd, (unsigned int)ci.pid);
+	WRITE_LIT(fd, " Tid: ");
+	write_uint(fd, (unsigned int)ci.tid);
+	WRITE_LIT(fd, "\n");
 
 	dump_stack_to_fd(fd, (ucontext_t *)ucontext);
-	write_str(fd, "========================================\n");
+	WRITE_LIT(fd, "========================================\n");
 
 	if (g_crash.cb)
 		g_crash.cb(&ci);
+}
+
+static void chain_terminate(int sig)
+{
+	struct sigaction dfl;
+	sigset_t set;
+	pid_t pid = getpid();
+	pid_t tid = get_tid();
+
+	memset(&dfl, 0, sizeof(dfl));
+	dfl.sa_handler = SIG_DFL;
+	sigemptyset(&dfl.sa_mask);
+	if (sigaction(sig, &dfl, NULL) != 0)
+		_exit(1);
+	sigemptyset(&set);
+	sigaddset(&set, sig);
+	if (sigprocmask(SIG_UNBLOCK, &set, NULL) != 0)
+		_exit(1);
+#if defined(SYS_tgkill)
+	if (syscall(SYS_tgkill, pid, tid, sig) == 0)
+		_exit(1);
+#endif
+	raise(sig);
+	_exit(1);
 }
 
 static void crash_handler(int sig, siginfo_t *info, void *ucontext)
@@ -249,35 +302,25 @@ static void crash_handler(int sig, siginfo_t *info, void *ucontext)
 	int fd;
 	int idx;
 
-	if (gpwn_sig_probe_active)
-		return;
-
 	if (__sync_lock_test_and_set(&g_crash.in_handler, 1))
 		_exit(1);
 
-	fd = open_dump_fd();
+	fd = dump_target_fd();
 	write_crash_body(fd, sig, info, ucontext, 0);
-	if (fd >= 0 && fd != STDERR_FILENO && (!gpwn_flog || fd != fileno(gpwn_flog))) {
-		fsync(fd);
-		close(fd);
-	}
 
 	if (g_crash.flags & GPWN_CRASH_CHAIN) {
 		idx = crash_sig_index(sig);
-		g_crash.in_handler = 0;
 		if (idx >= 0) {
 			struct sigaction *old = &g_crash.old[idx];
+
 			if (old->sa_flags & SA_SIGINFO) {
 				if (old->sa_sigaction)
 					old->sa_sigaction(sig, info, ucontext);
 			} else if (old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN) {
 				old->sa_handler(sig);
-			} else {
-				signal(sig, SIG_DFL);
-				raise(sig);
 			}
 		}
-		return;
+		chain_terminate(sig);
 	}
 
 	_exit(1);
@@ -290,27 +333,59 @@ static void setup_altstack(void)
 
 	if (g_crash.altstack_mem)
 		return;
-	sz = SIGSTKSZ * 4;
+	sz = (size_t)SIGSTKSZ * 4;
 	g_crash.altstack_mem = malloc(sz);
 	if (!g_crash.altstack_mem)
 		return;
 	memset(&ss, 0, sizeof(ss));
 	ss.ss_sp = g_crash.altstack_mem;
 	ss.ss_size = sz;
-	sigaltstack(&ss, NULL);
+	if (sigaltstack(&ss, NULL) == 0)
+		g_crash.altstack_active = 1;
+	else {
+		free(g_crash.altstack_mem);
+		g_crash.altstack_mem = NULL;
+	}
+}
+
+static void teardown_altstack(void)
+{
+	stack_t ss;
+
+	if (!g_crash.altstack_mem)
+		return;
+	if (g_crash.altstack_active) {
+		memset(&ss, 0, sizeof(ss));
+		ss.ss_flags = SS_DISABLE;
+		sigaltstack(&ss, NULL);
+		g_crash.altstack_active = 0;
+	}
+	free(g_crash.altstack_mem);
+	g_crash.altstack_mem = NULL;
+}
+
+static void close_dump_fd(void)
+{
+	if (g_crash.dump_fd >= 0) {
+		close(g_crash.dump_fd);
+		g_crash.dump_fd = -1;
+	}
 }
 
 GPWNAPI int crash_init(unsigned int flags)
 {
 	struct sigaction sa;
 	size_t i;
+	void *prime[1];
 
-	if (g_crash.active)
+	if (g_crash.active || g_crash.installed)
 		crash_shutdown();
 
 	g_crash.flags = flags;
 	if (flags & GPWN_CRASH_ALTSTACK)
 		setup_altstack();
+	if (g_crash.dump_path[0] && g_crash.dump_fd < 0)
+		g_crash.dump_fd = open_dump_path();
 
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_sigaction = crash_handler;
@@ -321,11 +396,20 @@ GPWNAPI int crash_init(unsigned int flags)
 
 	for (i = 0; i < sizeof(g_crash_sigs) / sizeof(g_crash_sigs[0]); i++) {
 		if (sigaction(g_crash_sigs[i], &sa, &g_crash.old[i]) != 0) {
-			crash_shutdown();
+			size_t j;
+
+			for (j = 0; j < i; j++)
+				sigaction(g_crash_sigs[j], &g_crash.old[j], NULL);
+			g_crash.installed = 0;
+			g_crash.flags = 0;
+			close_dump_fd();
+			teardown_altstack();
 			return 0;
 		}
 	}
+	g_crash.installed = i;
 	g_crash.active = 1;
+	(void)gpwn_backtrace(prime, 1);
 	return 1;
 }
 
@@ -333,16 +417,20 @@ GPWNAPI void crash_shutdown(void)
 {
 	size_t i;
 
-	if (!g_crash.active && !g_crash.altstack_mem)
+	if (!g_crash.active && !g_crash.installed && !g_crash.altstack_mem) {
+		close_dump_fd();
 		return;
-
-	for (i = 0; i < sizeof(g_crash_sigs) / sizeof(g_crash_sigs[0]); i++) {
-		if (g_crash.active)
-			sigaction(g_crash_sigs[i], &g_crash.old[i], NULL);
 	}
+
+	for (i = 0; i < g_crash.installed; i++)
+		sigaction(g_crash_sigs[i], &g_crash.old[i], NULL);
+	g_crash.installed = 0;
 	g_crash.active = 0;
 	g_crash.in_handler = 0;
+	g_crash.flags = 0;
 	g_crash.cb = 0;
+	close_dump_fd();
+	teardown_altstack();
 }
 
 GPWNAPI void crash_set_callback(gpwn_crash_callback_t cb)
@@ -352,25 +440,24 @@ GPWNAPI void crash_set_callback(gpwn_crash_callback_t cb)
 
 GPWNAPI int crash_set_dump_file(const char *path)
 {
+	close_dump_fd();
 	if (!path || !*path) {
 		g_crash.dump_path[0] = '\0';
 		return 1;
 	}
 	strncpy(g_crash.dump_path, path, sizeof(g_crash.dump_path) - 1);
 	g_crash.dump_path[sizeof(g_crash.dump_path) - 1] = '\0';
+	g_crash.dump_fd = open_dump_path();
 	return 1;
 }
 
 GPWNAPI void crash_manual_dump(const char *reason)
 {
-	int fd;
+	int fd = dump_target_fd();
 
-	fd = open_dump_fd();
 	write_crash_body(fd, 0, 0, 0, reason ? reason : "manual");
-	if (fd >= 0 && fd != STDERR_FILENO && (!gpwn_flog || fd != fileno(gpwn_flog))) {
+	if (fd != STDERR_FILENO)
 		fsync(fd);
-		close(fd);
-	}
 	GPWN_LOG("crash_manual_dump: %s\n", reason ? reason : "manual");
 }
 

@@ -60,6 +60,72 @@ typedef struct gpwn_site {
 static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
 static gpwn_site *sites = 0;
 
+static void unmap_page(void *p, size_t page)
+{
+    if (!p)
+        return;
+    munmap(p, page);
+    proc_maps_forget((uintptr_t)p, page);
+}
+
+typedef struct multi_live {
+    hook_handle *h;
+    struct multi_live *next;
+} multi_live;
+
+#define MULTI_RETIRED_MAX 256
+
+static multi_live *live_handles;
+static hook_handle *retired_handles[MULTI_RETIRED_MAX];
+static size_t retired_count;
+static size_t retired_next;
+
+static int live_valid(hook_handle *h)
+{
+    for (multi_live *it = live_handles; it; it = it->next) {
+        if (it->h == h)
+            return 1;
+    }
+    return 0;
+}
+
+static int live_register(hook_handle *h)
+{
+    multi_live *n = malloc(sizeof(*n));
+    if (!n)
+        return 0;
+    n->h = h;
+    n->next = live_handles;
+    live_handles = n;
+    return 1;
+}
+
+static void live_unregister(hook_handle *h)
+{
+    multi_live **pp = &live_handles;
+    while (*pp && (*pp)->h != h)
+        pp = &(*pp)->next;
+    if (*pp) {
+        multi_live *dead = *pp;
+        *pp = dead->next;
+        free(dead);
+    }
+}
+
+static void handle_retire(hook_handle *h)
+{
+    // keep retired handles addressable so a stale pointer is rejected, not freed
+    h->msite = 0;
+    if (retired_count < MULTI_RETIRED_MAX) {
+        retired_handles[retired_count++] = h;
+        return;
+    }
+    hook_handle *old = retired_handles[retired_next];
+    retired_handles[retired_next] = h;
+    retired_next = (retired_next + 1) % MULTI_RETIRED_MAX;
+    free(old);
+}
+
 static size_t site_leg(void *site, int is_thumb)
 {
     // how many bytes the shared site shell needs on this arch
@@ -311,50 +377,122 @@ static gpwn_site *find_locked(void *site, int is_thumb)
 }
 
 
-static void rebuild_locked(gpwn_site *s)
+typedef struct {
+    hook_handle *h;
+    uintptr_t target;
+    uint8_t jump[32];
+} rebuild_link;
+
+typedef struct {
+    hook_handle *h;
+    void *morig;
+    void **slot;
+    void *slot_val;
+} rebuild_snap;
+
+static bool rebuild_locked(gpwn_site *s)
 {
-    // rebuild chain so each enabled hook sees the next link
-    void *orig_entry = page_entry(s, s->orig_page);
-    uintptr_t target = (uintptr_t)s->orig_page;
-    int first = 1;
-    for (hook_handle *h = s->head; h; h = h->mnext) {
+    // rebuild chain so each enabled hook sees the next link.
+    // every write is snapshotted first; a failure restores the old mapping.
+    if (!s || s->leg > sizeof(s->backup))
+        return false;
+    size_t cap = (size_t)s->count + 1;
+    rebuild_link *links = calloc(cap, sizeof(*links));
+    rebuild_snap *snaps = calloc(cap, sizeof(*snaps));
+    uint8_t old_site[32];
+    uint8_t old_disp[32];
+    bool ok = false;
+    size_t ns = 0;
+    size_t n = 0;
+
+    if (!links || !snaps)
+        goto out;
+    if (!read_mem(old_site, s->site, s->leg)
+        || !read_mem(old_disp, s->disp_page, sizeof(old_disp)))
+        goto out;
+
+    for (hook_handle *h = s->head; h && ns < cap; h = h->mnext) {
+        snaps[ns].h = h;
+        snaps[ns].morig = h->morig;
+        snaps[ns].slot = h->morig_slot;
+        if (h->morig_slot)
+            snaps[ns].slot_val = *h->morig_slot;
+        ns++;
         if (!h->menabled)
             continue;
-        if (first) {
-            *h->morig_slot = orig_entry;
-            h->morig = orig_entry;
-            first = 0;
-        } else {
-            mjump_write(h->mjump, target, s->is_thumb);
-            void *e = page_entry(s, h->mjump);
-            *h->morig_slot = e;
-            h->morig = e;
+        if (n >= cap)
+            goto out;
+        links[n].h = h;
+        links[n].target = n ? (uintptr_t)links[n - 1].h->fake
+            : (uintptr_t)s->orig_page;
+        if (n && (!h->mjump || !read_mem(links[n].jump, h->mjump,
+                sizeof(links[n].jump))))
+            goto out;
+        n++;
+    }
+
+    for (size_t i = 1; i < n; i++) {
+        if (!mjump_write(links[i].h->mjump, links[i].target, s->is_thumb))
+            goto rollback;
+    }
+    if (!n) {
+        if (!write_mem(s->site, s->backup, s->leg))
+            goto rollback;
+    } else {
+        if (!mjump_write(s->disp_page, (uintptr_t)links[n - 1].h->fake,
+                s->is_thumb))
+            goto rollback;
+        if (!site_patch(s, s->disp_page))
+            goto rollback;
+    }
+
+    for (size_t i = 0; i < n; i++) {
+        void *e = (i == 0) ? page_entry(s, s->orig_page)
+            : page_entry(s, links[i].h->mjump);
+        if (links[i].h->morig_slot)
+            *links[i].h->morig_slot = e;
+        links[i].h->morig = e;
+    }
+    ok = true;
+    goto out;
+
+rollback:
+    write_mem(s->site, old_site, s->leg);
+    if (n) {
+        write_mem(s->disp_page, old_disp, sizeof(old_disp));
+        for (size_t i = 1; i < n; i++) {
+            if (links[i].h->mjump)
+                write_mem(links[i].h->mjump, links[i].jump,
+                    sizeof(links[i].jump));
         }
-        target = (uintptr_t)h->fake;
     }
-    if (first) {
-        // no enabled hooks left so restore original site bytes
-        write_mem(s->site, s->backup, s->leg);
-        return;
+    for (size_t i = 0; i < ns; i++) {
+        snaps[i].h->morig = snaps[i].morig;
+        if (snaps[i].slot)
+            *snaps[i].slot = snaps[i].slot_val;
     }
-    mjump_write(s->disp_page, target, s->is_thumb);
-    site_patch(s, s->disp_page);
+out:
+    free(links);
+    free(snaps);
+    return ok;
 }
 
-static void drop_site_locked(gpwn_site *s)
+static bool drop_site_locked(gpwn_site *s)
 {
+    if (!write_mem(s->site, s->backup, s->leg))
+        return false;
     gpwn_site **pp = &sites;
     while (*pp && *pp != s)
         pp = &(*pp)->next;
     if (*pp)
         *pp = s->next;
     size_t ps = (size_t)sysconf(_SC_PAGESIZE);
-    write_mem(s->site, s->backup, s->leg);
     if (s->orig_page)
-        munmap(s->orig_page, ps);
+        unmap_page(s->orig_page, ps);
     if (s->disp_page)
-        munmap(s->disp_page, ps);
+        unmap_page(s->disp_page, ps);
     free(s);
+    return true;
 }
 
 GPWNAPI bool multi_supported(void)
@@ -392,7 +530,7 @@ GPWNAPI hook_handle *multi_hook(void *address, void *fake,
         }
         hook_handle *h = calloc(1, sizeof(hook_handle));
         if (!h) {
-            munmap(jump, ps);
+            unmap_page(jump, ps);
             pthread_mutex_unlock(&mtx);
             return 0;
         }
@@ -413,6 +551,12 @@ GPWNAPI hook_handle *multi_hook(void *address, void *fake,
         h->msite = (struct gpwn_site *)s;
         h->morig_slot = original_func;
 
+        if (!live_register(h)) {
+            unmap_page(jump, ps);
+            free(h);
+            pthread_mutex_unlock(&mtx);
+            return 0;
+        }
         h->mprev = s->tail;
         if (s->tail)
             s->tail->mnext = h;
@@ -420,7 +564,20 @@ GPWNAPI hook_handle *multi_hook(void *address, void *fake,
             s->head = h;
         s->tail = h;
         s->count++;
-        rebuild_locked(s);
+        if (!rebuild_locked(s)) {
+            // rollback already restored the previous mapping; unlink the new link
+            s->tail = h->mprev;
+            if (h->mprev)
+                h->mprev->mnext = 0;
+            else
+                s->head = 0;
+            s->count--;
+            live_unregister(h);
+            unmap_page(jump, ps);
+            free(h);
+            pthread_mutex_unlock(&mtx);
+            return 0;
+        }
         pthread_mutex_unlock(&mtx);
         return h;
     }
@@ -475,9 +632,9 @@ GPWNAPI hook_handle *multi_hook(void *address, void *fake,
     gpwn_site *ns = calloc(1, sizeof(gpwn_site));
     if (opage == MAP_FAILED || dpage == MAP_FAILED || !h || !ns) {
         if (opage != MAP_FAILED)
-            munmap(opage, ps);
+            unmap_page(opage, ps);
         if (dpage != MAP_FAILED)
-            munmap(dpage, ps);
+            unmap_page(dpage, ps);
         free(h);
         free(ns);
         pthread_mutex_unlock(&mtx);
@@ -504,8 +661,8 @@ GPWNAPI hook_handle *multi_hook(void *address, void *fake,
                     acc += l;
                 }
                 if (acc < need) {
-                    munmap(opage, ps);
-                    munmap(dpage, ps);
+                    unmap_page(opage, ps);
+                    unmap_page(dpage, ps);
                     free(h);
                     free(ns);
                     pthread_mutex_unlock(&mtx);
@@ -525,8 +682,8 @@ GPWNAPI hook_handle *multi_hook(void *address, void *fake,
     else
         ok = morig_build(opage, (uintptr_t)site, live, leg, is_thumb);
     if (!ok) {
-        munmap(opage, ps);
-        munmap(dpage, ps);
+        unmap_page(opage, ps);
+        unmap_page(dpage, ps);
         free(h);
         free(ns);
         pthread_mutex_unlock(&mtx);
@@ -559,50 +716,92 @@ GPWNAPI hook_handle *multi_hook(void *address, void *fake,
     h->morig_slot = original_func;
 
     void *orig_entry = page_entry(ns, opage);
-    *original_func = orig_entry;
-    h->morig = orig_entry;
 
-    ns->next = sites;
-    sites = ns;
-    mjump_write(dpage, (uintptr_t)fake, is_thumb);
-    if (!site_patch(ns, dpage)) {
-
-        sites = ns->next;
-        write_mem(site, live, leg);
-        munmap(opage, ps);
-        munmap(dpage, ps);
+    if (!live_register(h)) {
+        unmap_page(opage, ps);
+        unmap_page(dpage, ps);
         free(h);
         free(ns);
         pthread_mutex_unlock(&mtx);
         return 0;
     }
+    ns->next = sites;
+    sites = ns;
+    // dispatcher and site must both land before the caller can see a callable original
+    if (!mjump_write(dpage, (uintptr_t)fake, is_thumb)
+        || !site_patch(ns, dpage)) {
+
+        sites = ns->next;
+        write_mem(site, live, leg);
+        live_unregister(h);
+        unmap_page(opage, ps);
+        unmap_page(dpage, ps);
+        free(h);
+        free(ns);
+        pthread_mutex_unlock(&mtx);
+        return 0;
+    }
+    *original_func = orig_entry;
+    h->morig = orig_entry;
     pthread_mutex_unlock(&mtx);
     return h;
 }
 
 static bool delete_locked(hook_handle *h)
 {
-    if (!h || !h->mchained || !h->msite)
+    if (!h || !live_valid(h) || !h->mchained || !h->msite)
         return false;
     gpwn_site *s = (gpwn_site *)h->msite;
-    if (s->head == h)
-        s->head = h->mnext;
-    if (s->tail == h)
-        s->tail = h->mprev;
-    if (h->mprev)
-        h->mprev->mnext = h->mnext;
-    if (h->mnext)
-        h->mnext->mprev = h->mprev;
-    s->count--;
-    size_t ps = (size_t)sysconf(_SC_PAGESIZE);
-    if (h->mjump)
-        munmap(h->mjump, ps);
-    h->msite = 0;
-    if (!s->head)
-        drop_site_locked(s);
+    hook_handle *prev = h->mprev;
+    hook_handle *next = h->mnext;
+
+    if (prev)
+        prev->mnext = next;
     else
-        rebuild_locked(s);
-    free(h);
+        s->head = next;
+    if (next)
+        next->mprev = prev;
+    else
+        s->tail = prev;
+    h->mprev = 0;
+    h->mnext = 0;
+    s->count--;
+
+    if (!s->head) {
+        if (!drop_site_locked(s)) {
+            if (prev)
+                prev->mnext = h;
+            else
+                s->head = h;
+            if (next)
+                next->mprev = h;
+            else
+                s->tail = h;
+            h->mprev = prev;
+            h->mnext = next;
+            s->count++;
+            return false;
+        }
+    } else if (!rebuild_locked(s)) {
+        if (prev)
+            prev->mnext = h;
+        else
+            s->head = h;
+        if (next)
+            next->mprev = h;
+        else
+            s->tail = h;
+        h->mprev = prev;
+        h->mnext = next;
+        s->count++;
+        return false;
+    }
+
+    size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+    live_unregister(h);
+    if (h->mjump)
+        unmap_page(h->mjump, ps);
+    handle_retire(h);
     return true;
 }
 
@@ -618,22 +817,44 @@ GPWNAPI bool multi_delete(hook_handle *h)
 
 GPWNAPI bool multi_enable(hook_handle *h)
 {
-    if (!h || !h->mchained)
+    if (!h)
         return false;
     pthread_mutex_lock(&mtx);
-    h->menabled = true;
-    rebuild_locked((gpwn_site *)h->msite);
+    if (!live_valid(h) || !h->msite) {
+        pthread_mutex_unlock(&mtx);
+        return false;
+    }
+    bool prev = h->menabled;
+    if (!prev) {
+        h->menabled = true;
+        if (!rebuild_locked((gpwn_site *)h->msite)) {
+            h->menabled = prev;
+            pthread_mutex_unlock(&mtx);
+            return false;
+        }
+    }
     pthread_mutex_unlock(&mtx);
     return true;
 }
 
 GPWNAPI bool multi_disable(hook_handle *h)
 {
-    if (!h || !h->mchained)
+    if (!h)
         return false;
     pthread_mutex_lock(&mtx);
-    h->menabled = false;
-    rebuild_locked((gpwn_site *)h->msite);
+    if (!live_valid(h) || !h->msite) {
+        pthread_mutex_unlock(&mtx);
+        return false;
+    }
+    bool prev = h->menabled;
+    if (prev) {
+        h->menabled = false;
+        if (!rebuild_locked((gpwn_site *)h->msite)) {
+            h->menabled = prev;
+            pthread_mutex_unlock(&mtx);
+            return false;
+        }
+    }
     pthread_mutex_unlock(&mtx);
     return true;
 }
@@ -650,32 +871,38 @@ static gpwn_site *lookup_locked(void *address)
     return find_locked(site, is_thumb);
 }
 
-GPWNAPI void multi_enable_all(void *address)
+static void set_all_locked(void *address, bool enabled)
 {
     if (!address)
         return;
     pthread_mutex_lock(&mtx);
     gpwn_site *s = lookup_locked(address);
-    if (s) {
-        for (hook_handle *h = s->head; h; h = h->mnext)
-            h->menabled = true;
-        rebuild_locked(s);
+    if (s && s->count) {
+        int n = s->count;
+        unsigned char *old = malloc((size_t)n);
+        size_t i = 0;
+        for (hook_handle *h = s->head; h && i < (size_t)n; h = h->mnext) {
+            old[i++] = h->menabled ? 1 : 0;
+            h->menabled = enabled;
+        }
+        if (!rebuild_locked(s)) {
+            i = 0;
+            for (hook_handle *h = s->head; h && i < (size_t)n; h = h->mnext)
+                h->menabled = old[i++] != 0;
+        }
+        free(old);
     }
     pthread_mutex_unlock(&mtx);
 }
 
+GPWNAPI void multi_enable_all(void *address)
+{
+    set_all_locked(address, true);
+}
+
 GPWNAPI void multi_disable_all(void *address)
 {
-    if (!address)
-        return;
-    pthread_mutex_lock(&mtx);
-    gpwn_site *s = lookup_locked(address);
-    if (s) {
-        for (hook_handle *h = s->head; h; h = h->mnext)
-            h->menabled = false;
-        rebuild_locked(s);
-    }
-    pthread_mutex_unlock(&mtx);
+    set_all_locked(address, false);
 }
 
 GPWNAPI void multi_delete_all(void *address)
@@ -686,7 +913,8 @@ GPWNAPI void multi_delete_all(void *address)
     gpwn_site *s = lookup_locked(address);
     while (s && s->head) {
         int last = (s->head == s->tail);
-        delete_locked(s->head);
+        if (!delete_locked(s->head))
+            break;
         if (last)
             break;
     }
@@ -695,9 +923,13 @@ GPWNAPI void multi_delete_all(void *address)
 
 GPWNAPI int multi_count(hook_handle *h)
 {
-    if (!h || !h->mchained || !h->msite)
+    if (!h)
         return 0;
     pthread_mutex_lock(&mtx);
+    if (!live_valid(h) || !h->msite) {
+        pthread_mutex_unlock(&mtx);
+        return 0;
+    }
     gpwn_site *s = (gpwn_site *)h->msite;
     int i = 1;
     int r = 0;
@@ -735,23 +967,68 @@ GPWNAPI hook_handle *multi_last(void *address)
 
 GPWNAPI hook_handle *multi_prev(hook_handle *h)
 {
-    if (!h || !h->mchained)
+    if (!h)
         return 0;
-    return h->mprev;
+    pthread_mutex_lock(&mtx);
+    hook_handle *r = 0;
+    if (live_valid(h))
+        r = h->mprev;
+    pthread_mutex_unlock(&mtx);
+    return r;
 }
 
 GPWNAPI hook_handle *multi_next(hook_handle *h)
 {
-    if (!h || !h->mchained)
+    if (!h)
         return 0;
-    return h->mnext;
+    pthread_mutex_lock(&mtx);
+    hook_handle *r = 0;
+    if (live_valid(h))
+        r = h->mnext;
+    pthread_mutex_unlock(&mtx);
+    return r;
+}
+
+GPWNAPI bool multi_is_live(hook_handle *h)
+{
+    if (!h)
+        return false;
+    pthread_mutex_lock(&mtx);
+    bool r = live_valid(h) != 0;
+    pthread_mutex_unlock(&mtx);
+    return r;
+}
+
+GPWNAPI size_t multi_snapshot(void *address, hook_handle **out, size_t max)
+{
+    if (!address)
+        return 0;
+    pthread_mutex_lock(&mtx);
+    gpwn_site *s = lookup_locked(address);
+    size_t n = 0;
+    if (s) {
+        for (hook_handle *h = s->head; h; h = h->mnext) {
+            if (!out)
+                n++;
+            else if (n < max)
+                out[n++] = h;
+            else
+                break;
+        }
+    }
+    pthread_mutex_unlock(&mtx);
+    return n;
 }
 
 GPWNAPI void *multi_old_func(hook_handle *h)
 {
-    if (!h || !h->mchained || !h->msite)
+    if (!h)
         return 0;
     pthread_mutex_lock(&mtx);
+    if (!live_valid(h) || !h->msite) {
+        pthread_mutex_unlock(&mtx);
+        return 0;
+    }
     gpwn_site *s = (gpwn_site *)h->msite;
     void *r = page_entry(s, s->orig_page);
     for (hook_handle *it = s->head; it && it != h; it = it->mnext) {
@@ -764,9 +1041,13 @@ GPWNAPI void *multi_old_func(hook_handle *h)
 
 GPWNAPI void *multi_orig_func(hook_handle *h)
 {
-    if (!h || !h->mchained || !h->msite)
+    if (!h)
         return 0;
     pthread_mutex_lock(&mtx);
+    if (!live_valid(h) || !h->msite) {
+        pthread_mutex_unlock(&mtx);
+        return 0;
+    }
     void *r = page_entry((gpwn_site *)h->msite,
         ((gpwn_site *)h->msite)->orig_page);
     pthread_mutex_unlock(&mtx);
@@ -775,9 +1056,13 @@ GPWNAPI void *multi_orig_func(hook_handle *h)
 
 GPWNAPI uint8_t *multi_backups(hook_handle *h, size_t *len)
 {
-    if (!h || !h->mchained || !h->msite)
+    if (!h)
         return 0;
     pthread_mutex_lock(&mtx);
+    if (!live_valid(h) || !h->msite) {
+        pthread_mutex_unlock(&mtx);
+        return 0;
+    }
     gpwn_site *s = (gpwn_site *)h->msite;
     if (len)
         *len = s->leg;
@@ -863,6 +1148,20 @@ GPWNAPI hook_handle *multi_prev(hook_handle *h)
 GPWNAPI hook_handle *multi_next(hook_handle *h)
 {
     (void)h;
+    return 0;
+}
+
+GPWNAPI bool multi_is_live(hook_handle *h)
+{
+    (void)h;
+    return false;
+}
+
+GPWNAPI size_t multi_snapshot(void *address, hook_handle **out, size_t max)
+{
+    (void)address;
+    (void)out;
+    (void)max;
     return 0;
 }
 

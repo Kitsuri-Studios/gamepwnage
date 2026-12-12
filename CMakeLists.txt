@@ -9,13 +9,13 @@ project(gamepwnage
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-if(BUILD_SHARED_LIB MATCHES "true")
+if(BUILD_SHARED_LIB)
     set(GAMEPWNAGE_BUILD_SHARED ON CACHE BOOL "" FORCE)
 endif()
-if(GPWN_DEBUG_BUILD MATCHES "true")
+if(GPWN_DEBUG_BUILD)
     set(GAMEPWNAGE_DEBUG ON CACHE BOOL "" FORCE)
 endif()
-if(USING_SIMD MATCHES "true")
+if(USING_SIMD)
     set(GAMEPWNAGE_ENABLE_SIMD ON CACHE BOOL "" FORCE)
 endif()
 
@@ -25,6 +25,10 @@ option(GAMEPWNAGE_DEBUG "Enable debug build helpers (GPWN_DEBUG)" OFF)
 option(GAMEPWNAGE_LOGGING "Enable GPWN_LOG (like USING_NEON)" OFF)
 option(GAMEPWNAGE_EXPORT_SYM "Export API symbols (EXPORT_SYM / default visibility)" OFF)
 option(GAMEPWNAGE_TESTING "Build qemu/host hook tests" OFF)
+option(GAMEPWNAGE_SANITIZE "Build with AddressSanitizer and UBSan" OFF)
+option(GAMEPWNAGE_TSAN "Build with ThreadSanitizer" OFF)
+option(GAMEPWNAGE_UBSAN "Build with UndefinedBehaviorSanitizer only" OFF)
+option(GAMEPWNAGE_STRESS "Add the quick real-world stress test to ctest" OFF)
 
 if(GAMEPWNAGE_BUILD_SHARED)
     set(GAMEPWNAGE_EXPORT_SYM ON CACHE BOOL "" FORCE)
@@ -73,6 +77,19 @@ set(GAMEPWNAGE_SOURCES
     src/arch/x86/decode_x86.c
     src/arch/x86/prologue_x86.c
 )
+
+if(GAMEPWNAGE_SANITIZE)
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+if(GAMEPWNAGE_TSAN)
+    add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=thread)
+endif()
+if(GAMEPWNAGE_UBSAN)
+    add_compile_options(-fsanitize=undefined -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=undefined)
+endif()
 
 set(GAMEPWNAGE_HEADERS
     include/gamepwnage/dynlib.h
@@ -148,7 +165,7 @@ target_include_directories(gamepwnage
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include/gamepwnage>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/gamepwnage>
-        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/gamepwnage>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
@@ -156,6 +173,16 @@ target_include_directories(gamepwnage
 target_compile_definitions(gamepwnage
     PUBLIC GPWN_USING_BUILD_CONFIG
 )
+
+if(GAMEPWNAGE_DEBUG)
+    target_compile_definitions(gamepwnage PRIVATE GPWN_DEBUG GPWN_LOGGING)
+elseif(GAMEPWNAGE_LOGGING)
+    target_compile_definitions(gamepwnage PRIVATE GPWN_LOGGING)
+endif()
+
+if(GAMEPWNAGE_EXPORT_SYM)
+    target_compile_definitions(gamepwnage PUBLIC EXPORT_SYM)
+endif()
 
 if(GAMEPWNAGE_ENABLE_SIMD)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm|aarch64|ARM|ARM64")
@@ -244,5 +271,13 @@ if(GAMEPWNAGE_TESTING)
         enable_testing()
         add_subdirectory(tests)
     endif()
+endif()
+
+if(GAMEPWNAGE_STRESS AND GAMEPWNAGE_TESTING AND NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME gpwn_stress_quick
+        COMMAND ${CMAKE_SOURCE_DIR}/tests/stress/run_stress.sh --quick)
+    set_tests_properties(gpwn_stress_quick PROPERTIES
+        TIMEOUT 600
+        LABELS stress)
 endif()
 

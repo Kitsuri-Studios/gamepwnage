@@ -104,7 +104,10 @@ GPWNAPI unsigned int get_proc_map_count(const char *module) {
 }
 GPWNAPI unsigned int get_proc_map(const char *module,
     proc_map *map_array, unsigned int max_map_count)  {
-    FILE* fd = fopen("/proc/self/maps", "r");
+    FILE* fd;
+    if (!map_array || !max_map_count)
+        return 0;
+    fd = fopen("/proc/self/maps", "r");
     if (!fd) {
         GPWN_LOG("get_proc_map() failed: Can't open map...\n");
         return 0;
@@ -132,51 +135,75 @@ GPWNAPI unsigned int get_proc_map(const char *module,
     return idx;
 }
 
-static char g_lib_name[256];
-static proc_map *g_lib_maps;
-static unsigned int g_lib_nmaps;
-static int g_lib_all;
+typedef struct gpwn_lib_maps {
+    char *name;
+    int all;
+    proc_map *maps;
+    unsigned int count;
+    struct gpwn_lib_maps *next;
+} gpwn_lib_maps;
+
+static gpwn_lib_maps *g_lib_cache;
 
 static void drop_lib_maps(void) {
-    free(g_lib_maps);
-    g_lib_maps = NULL;
-    g_lib_nmaps = 0;
-    g_lib_name[0] = 0;
-    g_lib_all = 0;
+    gpwn_lib_maps *it = g_lib_cache;
+    while (it) {
+        gpwn_lib_maps *next = it->next;
+        free(it->name);
+        free(it->maps);
+        free(it);
+        it = next;
+    }
+    g_lib_cache = 0;
 }
 
 GPWNAPI int get_lib_maps(const char *module, proc_map **out, unsigned int *nout) {
+    int all;
+    gpwn_lib_maps *it;
+
     if (!out || !nout)
         return 0;
-    int want_all = !module;
-    if (g_lib_maps && want_all == g_lib_all
-        && (want_all || (g_lib_name[0]
-            && strncmp(g_lib_name, module, sizeof(g_lib_name) - 1) == 0))) {
-        *out = g_lib_maps;
-        *nout = g_lib_nmaps;
-        return 1;
+    all = !module;
+    for (it = g_lib_cache; it; it = it->next) {
+        if (it->all != all)
+            continue;
+        if (all || (it->name && module && strcmp(it->name, module) == 0)) {
+            *out = it->maps;
+            *nout = it->count;
+            return 1;
+        }
     }
-    drop_lib_maps();
     unsigned int n = get_proc_map_count(module);
     if (!n)
         return 0;
-    proc_map *maps = calloc(n, sizeof(proc_map));
-    if (!maps)
+    gpwn_lib_maps *entry = calloc(1, sizeof(gpwn_lib_maps));
+    if (!entry)
         return 0;
-    n = get_proc_map(module, maps, n);
-    if (!n) {
-        free(maps);
+    entry->maps = calloc(n, sizeof(proc_map));
+    if (!entry->maps) {
+        free(entry);
         return 0;
     }
+    entry->all = all;
     if (module) {
-        strncpy(g_lib_name, module, sizeof(g_lib_name) - 1);
-        g_lib_name[sizeof(g_lib_name) - 1] = 0;
+        entry->name = strdup(module);
+        if (!entry->name) {
+            free(entry->maps);
+            free(entry);
+            return 0;
+        }
     }
-    g_lib_all = want_all;
-    g_lib_maps = maps;
-    g_lib_nmaps = n;
-    *out = maps;
-    *nout = n;
+    entry->count = get_proc_map(module, entry->maps, n);
+    if (!entry->count) {
+        free(entry->name);
+        free(entry->maps);
+        free(entry);
+        return 0;
+    }
+    entry->next = g_lib_cache;
+    g_lib_cache = entry;
+    *out = entry->maps;
+    *nout = entry->count;
     return 1;
 }
 
@@ -190,6 +217,10 @@ GPWNAPI void *get_module_addr(
     if(!maps)
         return 0;
     map_count = get_proc_map(_module, maps, map_count);
+    if (!map_count) {
+        free(maps);
+        return 0;
+    }
     uintptr_t addr = 0;
     // no perm filter means the load base, which is the first map for that name
     if(!_permissions || strlen(_permissions) < 3) {
@@ -206,17 +237,24 @@ GPWNAPI void *get_module_addr(
     free(maps);
     return (void*) addr;
 }
-// rereading maps on every query is the slow path. this cache is read only.
-#define GPWN_PROCMAP_CAP 2048
-static proc_map g_pm[GPWN_PROCMAP_CAP];
+static proc_map *g_pm;
 static unsigned int g_pm_n;
+static unsigned int g_pm_cap;
 static int g_pm_loaded;
 
 static void load_proc_maps(void)
 {
     unsigned int n = get_proc_map_count(0);
-    if (n > GPWN_PROCMAP_CAP)
-        n = GPWN_PROCMAP_CAP;
+    if (n > g_pm_cap) {
+        proc_map *next = realloc(g_pm, n * sizeof(proc_map));
+        if (!next) {
+            g_pm_n = 0;
+            g_pm_loaded = 1;
+            return;
+        }
+        g_pm = next;
+        g_pm_cap = n;
+    }
     if (n)
         n = get_proc_map(0, g_pm, n);
     g_pm_n = n;
@@ -225,18 +263,124 @@ static void load_proc_maps(void)
 
 static const proc_map *find_map(uintptr_t addr, int refresh)
 {
+    unsigned int lo;
+    unsigned int hi;
+
     if (!g_pm_loaded || refresh)
         load_proc_maps();
-    for (unsigned int i = 0; i < g_pm_n; i++) {
-        if (addr >= g_pm[i].start && addr < g_pm[i].end)
-            return &g_pm[i];
+    lo = 0;
+    hi = g_pm_n;
+    while (lo < hi) {
+        unsigned int mid = lo + (hi - lo) / 2;
+        if (addr < g_pm[mid].start)
+            hi = mid;
+        else if (addr >= g_pm[mid].end)
+            lo = mid + 1;
+        else
+            return &g_pm[mid];
     }
     return 0;
 }
 
+GPWNAPI void proc_maps_note(uintptr_t start, size_t len, int prot)
+{
+    unsigned int lo;
+    unsigned int hi;
+    unsigned int i;
+
+    if (!g_pm_loaded || !len)
+        return;
+    if (start + len < start)
+        return;
+    if (g_pm_n == g_pm_cap) {
+        unsigned int cap = g_pm_cap ? g_pm_cap * 2 : 128;
+        proc_map *next = realloc(g_pm, cap * sizeof(proc_map));
+        if (!next) {
+            g_pm_loaded = 0;
+            return;
+        }
+        g_pm = next;
+        g_pm_cap = cap;
+    }
+    lo = 0;
+    hi = g_pm_n;
+    while (lo < hi) {
+        unsigned int mid = lo + (hi - lo) / 2;
+        if (g_pm[mid].start < start)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    proc_maps_forget(start, len);
+    lo = 0;
+    hi = g_pm_n;
+    while (lo < hi) {
+        unsigned int mid = lo + (hi - lo) / 2;
+        if (g_pm[mid].start < start)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    i = lo;
+    memmove(&g_pm[i + 1], &g_pm[i], (g_pm_n - i) * sizeof(proc_map));
+    g_pm[i].start = start;
+    g_pm[i].end = start + len;
+    g_pm[i].prot = prot;
+    g_pm_n++;
+}
+
+GPWNAPI void proc_maps_forget(uintptr_t start, size_t len)
+{
+    unsigned int i = 0;
+    uintptr_t end = start + len;
+
+    if (!g_pm_loaded || !len || end < start)
+        return;
+    while (i < g_pm_n) {
+        proc_map *m = &g_pm[i];
+        if (m->end <= start || m->start >= end) {
+            i++;
+            continue;
+        }
+        if (start <= m->start && end >= m->end) {
+            memmove(&g_pm[i], &g_pm[i + 1],
+                (g_pm_n - i - 1) * sizeof(proc_map));
+            g_pm_n--;
+            continue;
+        }
+        if (start <= m->start) {
+            m->start = end;
+            i++;
+            continue;
+        }
+        if (end >= m->end) {
+            m->end = start;
+            i++;
+            continue;
+        }
+        if (g_pm_n == g_pm_cap) {
+            unsigned int cap = g_pm_cap ? g_pm_cap * 2 : 128;
+            proc_map *next = realloc(g_pm, cap * sizeof(proc_map));
+            if (!next) {
+                g_pm_loaded = 0;
+                return;
+            }
+            g_pm = next;
+            g_pm_cap = cap;
+            m = &g_pm[i];
+        }
+        memmove(&g_pm[i + 2], &g_pm[i + 1],
+            (g_pm_n - i - 1) * sizeof(proc_map));
+        g_pm[i + 1] = *m;
+        g_pm[i + 1].start = end;
+        m->end = start;
+        g_pm_n++;
+        i += 2;
+    }
+}
+
 GPWNAPI int get_prot(uintptr_t addr)
 {
-    // a fresh dlopen can miss the cache once. refresh only on that miss.
     const proc_map *m = find_map(addr, 0);
     if (!m)
         m = find_map(addr, 1);
@@ -261,16 +405,30 @@ GPWNAPI void proc_maps_invalidate(void)
 GPWNAPI int get_proc_mem(uintptr_t addr, void *dst, size_t n)
 {
     static int fd = -2;
-    ssize_t got;
+    size_t done = 0;
+    uint8_t *out = dst;
 
     if (!dst || !n)
         return 0;
     if (fd == -2)
         fd = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
+    if (fd < 0) {
+        fd = -2;
         return 0;
-    got = pread(fd, dst, n, (off_t)addr);
-    return got == (ssize_t)n;
+    }
+    while (done < n) {
+        ssize_t got = pread(fd, out + done, n - done,
+            (off_t)(addr + done));
+        if (got < 0) {
+            if (errno == EINTR)
+                continue;
+            return 0;
+        }
+        if (!got)
+            return 0;
+        done += (size_t)got;
+    }
+    return 1;
 }
 
 GPWNAPI int is_code(uintptr_t addr, const char *lib)
@@ -372,15 +530,12 @@ static void consider_gap(uintptr_t gap_lo, uintptr_t gap_hi_end, size_t size,
 GPWNAPI void *find_unmapped_skip(void *target, size_t size,
     void **skip, int nskip)
 {
-    unsigned int map_count = get_proc_map_count(0);
-    proc_map *maps = calloc(map_count, sizeof(proc_map));
-    if (!maps)
+    if (!g_pm_loaded)
+        load_proc_maps();
+    if (!g_pm_n)
         return 0;
-    unsigned int rd_map_count = get_proc_map(0, maps, map_count);
-    if (!rd_map_count) {
-        free(maps);
-        return 0;
-    }
+    const proc_map *maps = g_pm;
+    unsigned int rd_map_count = g_pm_n;
     uintptr_t t = (uintptr_t)target;
     uintptr_t min_addr = mmap_min_addr();
     uintptr_t best = 0;
@@ -415,7 +570,6 @@ GPWNAPI void *find_unmapped_skip(void *target, size_t size,
                 &best, &best_dist, page_size, sk, nsk);
     }
 
-    free(maps);
     return (void *)best;
 }
 

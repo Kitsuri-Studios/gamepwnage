@@ -26,6 +26,9 @@ typedef struct {
     byte* sig;      // pattern bytes with wildcards cleared to zero
     byte* mask;     // nonzero where the pattern byte must match
     char *libname;  // optional module name filter from maps
+    void *cache;    // private map snapshot reused by every result
+    int done;       // scan reached the end of the maps
+    int error;      // a map or allocation failure stopped the scan
 } sigscan_handle;
 
 #define GPWN_SIGSCAN_XMEM       1       // require executable maps
@@ -39,6 +42,8 @@ GPWNAPI sigscan_handle *sigscan_setup_raw(byte *sigbyte, byte *mask,
 GPWNAPI void sigscan_cleanup(sigscan_handle *handle);
 // Return the next match or a sentinel when the scan is finished.
 GPWNAPI void *get_sigscan_result(sigscan_handle *handle);
+/* 1 active, 0 done, -1 error */
+GPWNAPI int sigscan_status(sigscan_handle *handle);
 
 /* memmem in buffer. after = resume past prior hit, or null */
 GPWNAPI void *bytes_find(const void *hay, size_t hay_len,

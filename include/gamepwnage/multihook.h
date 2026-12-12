@@ -39,8 +39,13 @@ GPWNAPI void multi_delete_all(void *address);
 GPWNAPI int multi_count(hook_handle *h);
 GPWNAPI int multi_total(void *address);
 GPWNAPI hook_handle *multi_last(void *address);
+// best-effort links; use multi_snapshot for a stable walk under the lock
 GPWNAPI hook_handle *multi_prev(hook_handle *h);
 GPWNAPI hook_handle *multi_next(hook_handle *h);
+// copy up to max live handles; out NULL counts; returns the number copied
+GPWNAPI size_t multi_snapshot(void *address, hook_handle **out, size_t max);
+// true only while the handle owns a live chain entry
+GPWNAPI bool multi_is_live(hook_handle *h);
 GPWNAPI void *multi_old_func(hook_handle *h);
 GPWNAPI void *multi_orig_func(hook_handle *h);
 GPWNAPI uint8_t *multi_backups(hook_handle *h, size_t *len);

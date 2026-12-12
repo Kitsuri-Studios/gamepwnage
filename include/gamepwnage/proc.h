@@ -33,6 +33,9 @@ GPWNAPI void *get_module_addr(char *_module, char *_permissions);
 GPWNAPI int get_prot(uintptr_t addr);
 GPWNAPI uintptr_t get_map_end(uintptr_t addr);
 GPWNAPI void proc_maps_invalidate(void);
+/* keep the cached map table in sync after an internal mmap/munmap */
+GPWNAPI void proc_maps_note(uintptr_t start, size_t len, int prot);
+GPWNAPI void proc_maps_forget(uintptr_t start, size_t len);
 /* /proc/self/mem peek. 1 ok, 0 on fail / hole (no SIGBUS) */
 GPWNAPI int get_proc_mem(uintptr_t addr, void *dst, size_t n);
 /* rwx str -> PROT flags */

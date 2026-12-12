@@ -9,7 +9,7 @@
 
 #pragma once
 
-#include "platform.h"
+#include "../platform.h"
 
 #include <stdint.h>
 #include <stddef.h>

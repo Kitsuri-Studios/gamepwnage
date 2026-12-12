@@ -371,11 +371,39 @@ GPWNAPI void *nano_target(const void *stub, size_t max_len, gpwn_isa isa) {
     }
 
     if (isa == GPWN_ISA_X64 || isa == GPWN_ISA_X86) {
-        gpwn_x86_insn insn;
-        if (!x86_decode(p, max_len, isa == GPWN_ISA_X64, &insn))
+        int is_64 = isa == GPWN_ISA_X64;
+        size_t off = 0;
+
+        for (int step = 0; step < 4; step++) {
+            gpwn_x86_insn insn;
+
+            if (off >= max_len)
+                return NULL;
+            if (off + 4 <= max_len
+                && ((p[off] == 0xf3 && p[off + 1] == 0x0f
+                    && p[off + 2] == 0x1e
+                    && (p[off + 3] == 0xfa || p[off + 3] == 0xfb)))) {
+                off += 4;
+                continue;
+            }
+            if (!x86_decode(p + off, max_len - off, is_64, &insn))
+                return NULL;
+            if ((insn.is_jmp || insn.is_call) && insn.has_rel32
+                && !insn.is_indirect)
+                return (void *)x86_rel_target((uintptr_t)(p + off),
+                    insn.len, insn.rel32);
+            if (off + 6 <= max_len && p[off] == 0xff && p[off + 1] == 0x25) {
+                int32_t disp;
+                uintptr_t slot;
+                void *tgt = NULL;
+                memcpy(&disp, p + off + 2, sizeof(disp));
+                slot = (uintptr_t)(p + off) + 6 + (intptr_t)disp;
+                if (get_proc_mem(slot, &tgt, sizeof(tgt)))
+                    return tgt;
+                return NULL;
+            }
             return NULL;
-        if ((insn.is_jmp || insn.is_call) && insn.has_rel32 && !insn.is_indirect)
-            return (void *)x86_rel_target((uintptr_t)p, insn.len, insn.rel32);
+        }
         return NULL;
     }
     return NULL;

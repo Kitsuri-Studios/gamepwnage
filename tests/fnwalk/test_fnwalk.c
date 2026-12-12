@@ -80,6 +80,37 @@ static int test_call_cluster(void)
 	return 0;
 }
 
+static int test_nano_target_x86(void)
+{
+	uint8_t code[32];
+	uint8_t indirect[32];
+	uintptr_t target = (uintptr_t)code + 4096;
+	int32_t rel;
+	int32_t disp;
+	uintptr_t ptr = target;
+
+	memset(code, 0x90, sizeof(code));
+	code[0] = 0xf3;
+	code[1] = 0x0f;
+	code[2] = 0x1e;
+	code[3] = 0xfa;
+	code[4] = 0xe9;
+	rel = (int32_t)(target - ((uintptr_t)code + 9));
+	memcpy(code + 5, &rel, sizeof(rel));
+	TEST_REQUIRE(nano_target(code, sizeof(code), GPWN_ISA_X64)
+		== (void *)target, "nano endbr rel32");
+
+	memset(indirect, 0x90, sizeof(indirect));
+	indirect[0] = 0xff;
+	indirect[1] = 0x25;
+	disp = 10;
+	memcpy(indirect + 2, &disp, sizeof(disp));
+	memcpy(indirect + 16, &ptr, sizeof(ptr));
+	TEST_REQUIRE(nano_target(indirect, sizeof(indirect), GPWN_ISA_X64)
+		== (void *)target, "nano rip indirect");
+	return 0;
+}
+
 static int test_fn_match(void)
 {
 	uint32_t code[4] = {
@@ -108,4 +139,5 @@ TEST_MAIN("fnwalk",
 	TEST_CASE(test_fn_bls_a64),
 	TEST_CASE(test_find_bytes_mask),
 	TEST_CASE(test_call_cluster),
+	TEST_CASE(test_nano_target_x86),
 	TEST_CASE(test_fn_match))

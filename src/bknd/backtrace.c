@@ -30,14 +30,14 @@
 
 #if !defined(__linux__)
 
-GPWNAPI int gpwn_backtrace(void **frames, int max)
+GPWNAPI int backtrace(void **frames, int max)
 {
 	(void)frames;
 	(void)max;
 	return 0;
 }
 
-GPWNAPI int gpwn_backtrace_from_ucontext(ucontext_t *uc, void **frames, int max)
+GPWNAPI int backtrace_from_ucontext(ucontext_t *uc, void **frames, int max)
 {
 	(void)uc;
 	(void)frames;
@@ -45,7 +45,7 @@ GPWNAPI int gpwn_backtrace_from_ucontext(ucontext_t *uc, void **frames, int max)
 	return 0;
 }
 
-GPWNAPI int gpwn_format_frame(void *pc, char *buf, size_t buflen)
+GPWNAPI int format_frame(void *pc, char *buf, size_t buflen)
 {
 	if (!buf || buflen == 0)
 		return 0;
@@ -217,7 +217,7 @@ static int walk_fp_chain(void **frames, int max, uintptr_t pc, uintptr_t fp, uin
 	return n;
 }
 
-GPWNAPI int gpwn_backtrace(void **frames, int max)
+GPWNAPI int backtrace(void **frames, int max)
 {
 	uintptr_t pc = 0;
 	uintptr_t fp = 0;
@@ -251,7 +251,7 @@ GPWNAPI int gpwn_backtrace(void **frames, int max)
 	return walk_fp_chain(frames, max, pc, fp, lr);
 }
 
-GPWNAPI int gpwn_backtrace_from_ucontext(ucontext_t *uc, void **frames, int max)
+GPWNAPI int backtrace_from_ucontext(ucontext_t *uc, void **frames, int max)
 {
 	uintptr_t pc = 0;
 	uintptr_t fp = 0;
@@ -283,7 +283,7 @@ GPWNAPI int gpwn_backtrace_from_ucontext(ucontext_t *uc, void **frames, int max)
 	return walk_fp_chain(frames, max, pc, fp, lr);
 }
 
-GPWNAPI int gpwn_format_frame(void *pc, char *buf, size_t buflen)
+GPWNAPI int format_frame(void *pc, char *buf, size_t buflen)
 {
 	char mod[256];
 	Dl_info info;

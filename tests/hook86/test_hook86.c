@@ -32,25 +32,25 @@ static int test_decode(void)
 	uint8_t a8[2] = {0xa8, 0x7f};
 	uint8_t x87[2] = {0xd9, 0xc0};
 
-	TEST_REQUIRE(gpwn_x86_decode((uint8_t *)"\x90", 1, 1, &d) == 1, "x86 nop len");
-	TEST_REQUIRE(gpwn_x86_decode((uint8_t *)"\xc3", 1, 1, &d) == 1, "x86 ret len");
-	TEST_REQUIRE(gpwn_x86_decode(call, 5, 1, &d) == 5 && d.imm_off == 1
+	TEST_REQUIRE(x86d_decode((uint8_t *)"\x90", 1, 1, &d) == 1, "x86 nop len");
+	TEST_REQUIRE(x86d_decode((uint8_t *)"\xc3", 1, 1, &d) == 1, "x86 ret len");
+	TEST_REQUIRE(x86d_decode(call, 5, 1, &d) == 5 && d.imm_off == 1
 		&& d.imm_size == 4, "x86 call len");
-	TEST_REQUIRE(gpwn_x86_decode(mov, 3, 1, &d) == 3 && d.modrm_off == 1
+	TEST_REQUIRE(x86d_decode(mov, 3, 1, &d) == 3 && d.modrm_off == 1
 		&& d.disp_off == 2 && d.disp_size == 1, "x86 modrm");
-	TEST_REQUIRE(gpwn_x86_decode(rip, 6, 1, &d) == 6 && d.rip_rel, "x86 riprel 64");
-	TEST_REQUIRE(gpwn_x86_decode(rip, 6, 0, &d) == 6 && !d.rip_rel, "x86 riprel 32");
-	TEST_REQUIRE(gpwn_x86_decode(f6_imm, 3, 0, &d) == 3 && d.imm_size == 1,
+	TEST_REQUIRE(x86d_decode(rip, 6, 1, &d) == 6 && d.rip_rel, "x86 riprel 64");
+	TEST_REQUIRE(x86d_decode(rip, 6, 0, &d) == 6 && !d.rip_rel, "x86 riprel 32");
+	TEST_REQUIRE(x86d_decode(f6_imm, 3, 0, &d) == 3 && d.imm_size == 1,
 		"x86 f6 imm");
-	TEST_REQUIRE(gpwn_x86_decode(f6_noimm, 2, 0, &d) == 2 && d.imm_size == 0,
+	TEST_REQUIRE(x86d_decode(f6_noimm, 2, 0, &d) == 2 && d.imm_size == 0,
 		"x86 f6 noimm");
-	TEST_REQUIRE(gpwn_x86_decode(enter, 4, 0, &d) == 4 && d.imm_size == 3,
+	TEST_REQUIRE(x86d_decode(enter, 4, 0, &d) == 4 && d.imm_size == 3,
 		"x86 enter");
-	TEST_REQUIRE(gpwn_x86_decode(a8, 2, 0, &d) == 2 && d.imm_size == 1, "x86 a8");
-	TEST_REQUIRE(gpwn_x86_decode(x87, 2, 0, &d) == 2 && d.modrm_off == 1, "x86 x87");
-	TEST_REQUIRE(!gpwn_x86_decode(0, 4, 1, &d)
-		&& !gpwn_x86_decode((uint8_t *)"\x90", 0, 1, &d), "x86 null passed");
-	TEST_REQUIRE(!gpwn_x86_decode(trunc, 3, 1, &d), "x86 trunc passed");
+	TEST_REQUIRE(x86d_decode(a8, 2, 0, &d) == 2 && d.imm_size == 1, "x86 a8");
+	TEST_REQUIRE(x86d_decode(x87, 2, 0, &d) == 2 && d.modrm_off == 1, "x86 x87");
+	TEST_REQUIRE(!x86d_decode(0, 4, 1, &d)
+		&& !x86d_decode((uint8_t *)"\x90", 0, 1, &d), "x86 null passed");
+	TEST_REQUIRE(!x86d_decode(trunc, 3, 1, &d), "x86 trunc passed");
 	return 0;
 }
 
@@ -65,7 +65,7 @@ static int test_abs_and_reloc(void)
 #if defined(__x86_64__) || defined(__amd64__)
 	uint64_t v = 0;
 
-	TEST_REQUIRE(gpwn_x86_emit_abs_jump(out, 0x1122334455667788ull) == 14,
+	TEST_REQUIRE(x86_emit_abs_jump(out, 0x1122334455667788ull) == 14,
 		"x86 abs len");
 	TEST_REQUIRE(out[0] == 0xff && out[1] == 0x25, "x86 abs bytes");
 	memcpy(&v, out + 6, 8);
@@ -73,19 +73,19 @@ static int test_abs_and_reloc(void)
 #else
 	uint32_t v = 0;
 
-	TEST_REQUIRE(gpwn_x86_emit_abs_jump(out, 0x11223344u) == 6, "x86 abs len");
+	TEST_REQUIRE(x86_emit_abs_jump(out, 0x11223344u) == 6, "x86 abs len");
 	TEST_REQUIRE(out[0] == 0x68 && out[5] == 0xc3, "x86 abs bytes");
 	memcpy(&v, out + 1, 4);
 	TEST_REQUIRE(v == 0x11223344u, "x86 abs addr");
 #endif
-	TEST_REQUIRE(!gpwn_x86_emit_abs_jump(0, 0), "x86 abs null passed");
-	TEST_REQUIRE(gpwn_x86_reloc(plain, 0x2000, src, 0x1000, 3, 1), "x86 reloc plain");
+	TEST_REQUIRE(!x86_emit_abs_jump(0, 0), "x86 abs null passed");
+	TEST_REQUIRE(x86_reloc(plain, 0x2000, src, 0x1000, 3, 1), "x86 reloc plain");
 	TEST_REQUIRE(!memcmp(plain, src, 3), "x86 reloc bytes");
-	TEST_REQUIRE(gpwn_x86_reloc(ro, 0x2000, rs, 0x1000, 6, 1), "x86 reloc rip");
+	TEST_REQUIRE(x86_reloc(ro, 0x2000, rs, 0x1000, 6, 1), "x86 reloc rip");
 	memcpy(&disp, ro + 2, 4);
 	TEST_REQUIRE(disp == (int32_t)(0x1000 - 0x2000), "x86 reloc slide");
-	TEST_REQUIRE(!gpwn_x86_reloc(plain, 0x2000, src, 0x1000, 0, 1)
-		&& !gpwn_x86_reloc(0, 0, src, 0x1000, 3, 1), "x86 reloc junk");
+	TEST_REQUIRE(!x86_reloc(plain, 0x2000, src, 0x1000, 0, 1)
+		&& !x86_reloc(0, 0, src, 0x1000, 3, 1), "x86 reloc junk");
 	return 0;
 }
 
@@ -113,7 +113,7 @@ static int test_gotpc(void)
 	page[10] = 0x34;
 	page[11] = 0x12;
 
-	TEST_REQUIRE(gpwn_x86_reloc(out, (uintptr_t)page + 0x1000, page,
+	TEST_REQUIRE(x86_reloc(out, (uintptr_t)page + 0x1000, page,
 		(uintptr_t)page, 12, 0), "gotpc callpop reloc");
 	TEST_REQUIRE(out[0] == 0xbb, "gotpc mov ebx");
 	memcpy(&imm, out + 1, 4);
@@ -137,7 +137,7 @@ static int test_gotpc(void)
 		page[9] = 3;
 		page[10] = 4;
 	}
-	TEST_REQUIRE(gpwn_x86_reloc(out, (uintptr_t)page + 0x2000, page,
+	TEST_REQUIRE(x86_reloc(out, (uintptr_t)page + 0x2000, page,
 		(uintptr_t)page, 11, 0), "gotpc thunk reloc");
 	TEST_REQUIRE(out[0] == 0xbb, "gotpc thunk mov");
 	memcpy(&imm, out + 1, 4);

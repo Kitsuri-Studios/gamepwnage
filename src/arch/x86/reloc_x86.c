@@ -39,7 +39,7 @@ static int x86_is_pop_reg(uint8_t b, int *out_reg)
 	return 1;
 }
 
-GPWNAPI size_t gpwn_x86_decode(const uint8_t *code, size_t max_len,
+GPWNAPI size_t x86d_decode(const uint8_t *code, size_t max_len,
 	int is_64bit, gpwn_x86d *d)
 {
 	// decode one insn enough to know length and relocatable fields
@@ -342,7 +342,7 @@ static int x86_try_gotpc_call(uint8_t *o, const uint8_t *s, size_t off,
 	return 1;
 }
 
-GPWNAPI bool gpwn_x86_reloc(void *out, uintptr_t dst_addr,
+GPWNAPI bool x86_reloc(void *out, uintptr_t dst_addr,
 	const void *src, uintptr_t src_addr, size_t len, int is_64bit)
 {
 	// copy stolen bytes and fix PC rel branches and RIP rel loads
@@ -355,7 +355,7 @@ GPWNAPI bool gpwn_x86_reloc(void *out, uintptr_t dst_addr,
 
 	while (off < len) {
 		gpwn_x86d d;
-		size_t l = gpwn_x86_decode(s + off, len - off, is_64bit, &d);
+		size_t l = x86d_decode(s + off, len - off, is_64bit, &d);
 		if (!l)
 			return false;
 
@@ -432,7 +432,7 @@ GPWNAPI bool gpwn_x86_reloc(void *out, uintptr_t dst_addr,
 	return true;
 }
 
-GPWNAPI size_t gpwn_x86_emit_abs_jump(void *out, uintptr_t dst)
+GPWNAPI size_t x86_emit_abs_jump(void *out, uintptr_t dst)
 {
 	if (!out)
 		return 0;

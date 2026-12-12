@@ -1,0 +1,108 @@
+#include <stdint.h>
+#include <string.h>
+
+#include "arch/decode.h"
+#include "arch/aarch64_decode.h"
+#include "arch/aarch64_prologue.h"
+#include "arch/arm_decode.h"
+#include "arch/x86_decode.h"
+#include "arch/x86_prologue.h"
+#include "tester/suite.h"
+
+static int test_isa_host(void)
+{
+	gpwn_isa isa = isa_host();
+
+	TEST_REQUIRE(isa != GPWN_ISA_HOST, "isa host unset");
+	return 0;
+}
+
+static int test_a64_bl_adr(void)
+{
+	uintptr_t pc = 0x1000;
+	uint32_t bl = 0x94000000u | 4u; /* +16 */
+	uint32_t b = 0x14000000u | 8u;  /* +32 */
+	uint32_t adr;
+
+	TEST_REQUIRE(a64_is_bl(bl) && !a64_is_b(bl), "a64 bl class");
+	TEST_REQUIRE(a64_b_bl_target(bl, pc) == pc + 16, "a64 bl tgt");
+	TEST_REQUIRE(a64_is_b(b) && !a64_is_bl(b), "a64 b class");
+	TEST_REQUIRE(a64_b_bl_target(b, pc) == pc + 32, "a64 b tgt");
+
+	/* adr x0, pc+8  immlo=0 immhi=2 */
+	adr = 0x10000000u | (2u << 5);
+	TEST_REQUIRE(a64_is_adr(adr), "a64 adr class");
+	TEST_REQUIRE(a64_adr_target(adr, pc) == pc + 8, "a64 adr tgt");
+	TEST_REQUIRE(a64_rd(adr) == 0, "a64 adr rd");
+	return 0;
+}
+
+static int test_a64_prologue(void)
+{
+	uint32_t pac = 0xD503233Fu; /* paciasp */
+	uint32_t stp = 0xA9BF7BFDu; /* stp x29,x30,[sp,#-16]! */
+	uint32_t junk = 0xD503201Fu; /* nop */
+
+	TEST_REQUIRE(a64_is_prol(pac)
+		&& a64_prol_kind(&pac, 1) == GPWN_A64_PROL_PAC, "a64 pac prol");
+	TEST_REQUIRE(a64_is_prol(stp)
+		&& a64_prol_kind(&stp, 1) == GPWN_A64_PROL_STP_FP_LR,
+		"a64 stp prol");
+	TEST_REQUIRE(!a64_is_prol(junk)
+		&& a64_prol_kind(&junk, 1) == GPWN_A64_PROL_NONE, "a64 nop prol");
+	return 0;
+}
+
+static int test_a32_bl(void)
+{
+	uintptr_t pc = 0x2000;
+	/* bl pc+8 : imm24 = 0 (a32 pc+8 already baked in decode?) */
+	uint32_t bl = 0xEB000000u;
+	uintptr_t tgt;
+
+	TEST_REQUIRE(a32_is_bl(bl), "a32 bl class");
+	tgt = a32_b_bl_target(bl, pc);
+	TEST_REQUIRE(tgt == pc + 8, "a32 bl tgt");
+	return 0;
+}
+
+static int test_x86_call(void)
+{
+	uint8_t call64[] = { 0xE8, 0x10, 0x00, 0x00, 0x00 };
+	uint8_t jmp32[] = { 0xE9, 0x20, 0x00, 0x00, 0x00 };
+	gpwn_x86_insn insn;
+	uintptr_t pc = 0x4000;
+
+	TEST_REQUIRE(x86_decode(call64, sizeof(call64), 1, &insn)
+		&& insn.is_call && insn.has_rel32 && insn.len == 5, "x64 call");
+	TEST_REQUIRE(x86_rel_target(pc, insn.len, insn.rel32) == pc + 5 + 0x10,
+		"x64 call tgt");
+	TEST_REQUIRE(x86_decode(jmp32, sizeof(jmp32), 0, &insn)
+		&& insn.is_jmp && insn.has_rel32, "x86 jmp");
+	TEST_REQUIRE(x86_rel_target(pc, insn.len, insn.rel32) == pc + 5 + 0x20,
+		"x86 jmp tgt");
+	return 0;
+}
+
+static int test_x86_prologue(void)
+{
+	uint8_t push_rbp[] = { 0x55, 0x48, 0x89, 0xE5 }; /* push rbp; mov rbp,rsp */
+	uint8_t endbr64[] = { 0xF3, 0x0F, 0x1E, 0xFA };
+	uint8_t junk[] = { 0x90, 0x90 };
+
+	TEST_REQUIRE(x86_prol_kind(push_rbp, sizeof(push_rbp), 1)
+		!= GPWN_X86_PROL_NONE, "x64 frame prol");
+	TEST_REQUIRE(x86_prol_kind(endbr64, sizeof(endbr64), 1)
+		!= GPWN_X86_PROL_NONE, "x64 endbr prol");
+	TEST_REQUIRE(x86_prol_kind(junk, sizeof(junk), 1)
+		== GPWN_X86_PROL_NONE, "x64 nop prol");
+	return 0;
+}
+
+TEST_MAIN("decode",
+	TEST_CASE(test_isa_host),
+	TEST_CASE(test_a64_bl_adr),
+	TEST_CASE(test_a64_prologue),
+	TEST_CASE(test_a32_bl),
+	TEST_CASE(test_x86_call),
+	TEST_CASE(test_x86_prologue))

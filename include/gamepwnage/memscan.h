@@ -40,6 +40,10 @@ GPWNAPI void sigscan_cleanup(sigscan_handle *handle);
 // Return the next match or a sentinel when the scan is finished.
 GPWNAPI void *get_sigscan_result(sigscan_handle *handle);
 
+/* memmem in buffer. after = resume past prior hit, or null */
+GPWNAPI void *bytes_find(const void *hay, size_t hay_len,
+    const void *needle, size_t needle_len, void *after);
+
 #ifdef __cplusplus
 }
 #endif

@@ -23,7 +23,7 @@ GPWN_BKND size_t search_sigpattern_hybrid(byte *data, size_t data_len,
     byte *sigbyte, byte *mask, size_t sig_len, size_t block_size);
 GPWNAPI sigscan_handle *sigscan_setup(const char *signature_str,
     const char *libname, int flags) {
-    // Build a scan handle from a human readable signature string.
+    // callers paste ida style sigs. parse them once into bytes and a mask.
     sigscan_handle *handle = malloc(sizeof(sigscan_handle));
     if(!handle) {
         GPWN_LOG("sigscan_setup() failed : "
@@ -49,7 +49,7 @@ GPWNAPI sigscan_handle *sigscan_setup(const char *signature_str,
 }
 GPWNAPI sigscan_handle *sigscan_setup_raw(byte *sigbyte, byte *mask,
     size_t sig_size, const char *libname, int flags) {
-    // Build a scan handle from raw signature and mask bytes.
+    // raw path is for a caller that already split pattern and wildcards
     sigscan_handle *handle = malloc(sizeof(sigscan_handle));
     if(!handle) {
         GPWN_LOG("sigscan_setup_raw() failed : "
@@ -83,7 +83,7 @@ GPWNAPI sigscan_handle *sigscan_setup_raw(byte *sigbyte, byte *mask,
     }
     memcpy(handle->sig, sigbyte, sig_size);
     memcpy(handle->mask, mask, sig_size);
-    // Clear signature bytes that the mask marks as wildcards.
+    // a wild byte must not be required to match, even if the pat still has junk there
     for(size_t i = 0; i < sig_size; i++) {
         if(!handle->mask[i])
             handle->sig[i] = 0;
@@ -101,7 +101,7 @@ GPWNAPI void sigscan_cleanup(sigscan_handle *handle) {
     free(handle);
 }
 GPWNAPI void *get_sigscan_result(sigscan_handle *handle) {
-    // Resume from the last hit and return the next matching address.
+    // one call returns one hit so the caller can stop without scanning the rest
     if(!handle || handle->next == (void*)-1)
         return (void*)-1;
     int required_prot = PROT_READ;
@@ -133,7 +133,7 @@ GPWNAPI void *get_sigscan_result(sigscan_handle *handle) {
         free(maps);
         return (void*) -1;
     }
-    // Scan each matching map that has the permissions we need.
+    // wrong prot faults or hits data the sig was never meant for
     for(unsigned int i = 0; i < map_count; i++) {
         size_t map_len = maps[i].end - maps[i].start;
         if(map_len < handle->sig_size)
@@ -187,7 +187,7 @@ static inline uint8_t hextonib(char hex) {
 }
 GPWN_BKND size_t parse_sigpattern(const char *in_pattern,
     byte **sigbyte, byte **mask) {
-    // Turn a hex signature string with optional wildcards into bytes and a mask.
+    // ?? in the string is a wildcard. everything else must be a real hex byte.
     size_t pat_len = strlen(in_pattern);
     *sigbyte = malloc((pat_len / 2) + 1);
     *mask    = malloc((pat_len / 2) + 1);
@@ -491,4 +491,38 @@ GPWN_BKND size_t search_sigpattern_hybrid(byte *data, size_t data_len,
             return i;
     }
     return (size_t)-1;
+}
+
+GPWNAPI void *bytes_find(const void *hay, size_t hay_len,
+    const void *needle, size_t needle_len, void *after)
+{
+    const unsigned char *base;
+    const unsigned char *end;
+    const unsigned char *start;
+
+    if (!hay || !needle || !needle_len || hay_len < needle_len)
+        return NULL;
+    base = (const unsigned char *)hay;
+    end = base + hay_len;
+    start = base;
+    if (after) {
+        uintptr_t a = (uintptr_t)after;
+        if (a < (uintptr_t)base)
+            start = base;
+        else if (a >= (uintptr_t)end)
+            return NULL;
+        else
+            start = (const unsigned char *)after + 1;
+    }
+    if ((size_t)(end - start) < needle_len)
+        return NULL;
+#if defined(_GNU_SOURCE) || defined(__GLIBC__) || defined(__ANDROID__)
+    return memmem(start, (size_t)(end - start), needle, needle_len);
+#else
+    for (const unsigned char *p = start; p + needle_len <= end; p++) {
+        if (memcmp(p, needle, needle_len) == 0)
+            return (void *)p;
+    }
+    return NULL;
+#endif
 }

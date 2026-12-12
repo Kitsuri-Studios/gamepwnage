@@ -28,7 +28,7 @@ extern "C" {
 extern FILE *gpwn_flog;
 
 // send later log output to this append only file instead of stderr
-GPWNAPI int gpwn_set_log_file(char *file);
+GPWNAPI int set_log_file(char *file);
 
 GPWNAPI void gpwn_log(const char *fmt, ...);
 

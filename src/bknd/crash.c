@@ -35,33 +35,33 @@
 
 #if !defined(__linux__)
 
-GPWNAPI int gpwn_crash_init(unsigned int flags)
+GPWNAPI int crash_init(unsigned int flags)
 {
 	(void)flags;
 	return 0;
 }
 
-GPWNAPI void gpwn_crash_shutdown(void)
+GPWNAPI void crash_shutdown(void)
 {
 }
 
-GPWNAPI void gpwn_crash_set_callback(gpwn_crash_callback_t cb)
+GPWNAPI void crash_set_callback(gpwn_crash_callback_t cb)
 {
 	(void)cb;
 }
 
-GPWNAPI int gpwn_crash_set_dump_file(const char *path)
+GPWNAPI int crash_set_dump_file(const char *path)
 {
 	(void)path;
 	return 0;
 }
 
-GPWNAPI void gpwn_crash_manual_dump(const char *reason)
+GPWNAPI void crash_manual_dump(const char *reason)
 {
 	(void)reason;
 }
 
-GPWNAPI int gpwn_crash_is_active(void)
+GPWNAPI int crash_is_active(void)
 {
 	return 0;
 }
@@ -108,7 +108,7 @@ static int crash_sig_index(int sig)
 	return -1;
 }
 
-static pid_t gpwn_get_tid(void)
+static pid_t get_tid(void)
 {
 #if defined(__NR_gettid)
 	return (pid_t)syscall(__NR_gettid);
@@ -183,12 +183,12 @@ static void dump_stack_to_fd(int fd, ucontext_t *uc)
 
 	write_str(fd, "\n=== STACK ===\n");
 	if (uc)
-		n = gpwn_backtrace_from_ucontext(uc, frames, GPWN_CRASH_MAX_FRAMES);
+		n = backtrace_from_ucontext(uc, frames, GPWN_CRASH_MAX_FRAMES);
 	else
-		n = gpwn_backtrace(frames, GPWN_CRASH_MAX_FRAMES);
+		n = backtrace(frames, GPWN_CRASH_MAX_FRAMES);
 
 	for (i = 0; i < n; i++) {
-		if (gpwn_format_frame(frames[i], line, sizeof(line))) {
+		if (format_frame(frames[i], line, sizeof(line))) {
 			write_str(fd, "  #");
 			{
 				char num[16];
@@ -215,7 +215,7 @@ static void write_crash_body(int fd, int sig, siginfo_t *info, void *ucontext, c
 	ci.code = info ? info->si_code : 0;
 	ci.fault_addr = info ? info->si_addr : 0;
 	ci.pid = (int)getpid();
-	ci.tid = (int)gpwn_get_tid();
+	ci.tid = (int)get_tid();
 
 	write_str(fd, "========================================\n");
 	write_str(fd, "       GPWN CRASH REPORT\n");
@@ -244,7 +244,7 @@ static void write_crash_body(int fd, int sig, siginfo_t *info, void *ucontext, c
 		g_crash.cb(&ci);
 }
 
-static void gpwn_crash_handler(int sig, siginfo_t *info, void *ucontext)
+static void crash_handler(int sig, siginfo_t *info, void *ucontext)
 {
 	int fd;
 	int idx;
@@ -300,20 +300,20 @@ static void setup_altstack(void)
 	sigaltstack(&ss, NULL);
 }
 
-GPWNAPI int gpwn_crash_init(unsigned int flags)
+GPWNAPI int crash_init(unsigned int flags)
 {
 	struct sigaction sa;
 	size_t i;
 
 	if (g_crash.active)
-		gpwn_crash_shutdown();
+		crash_shutdown();
 
 	g_crash.flags = flags;
 	if (flags & GPWN_CRASH_ALTSTACK)
 		setup_altstack();
 
 	memset(&sa, 0, sizeof(sa));
-	sa.sa_sigaction = gpwn_crash_handler;
+	sa.sa_sigaction = crash_handler;
 	sa.sa_flags = SA_SIGINFO | SA_RESTART;
 	if (flags & GPWN_CRASH_ALTSTACK)
 		sa.sa_flags |= SA_ONSTACK;
@@ -321,7 +321,7 @@ GPWNAPI int gpwn_crash_init(unsigned int flags)
 
 	for (i = 0; i < sizeof(g_crash_sigs) / sizeof(g_crash_sigs[0]); i++) {
 		if (sigaction(g_crash_sigs[i], &sa, &g_crash.old[i]) != 0) {
-			gpwn_crash_shutdown();
+			crash_shutdown();
 			return 0;
 		}
 	}
@@ -329,7 +329,7 @@ GPWNAPI int gpwn_crash_init(unsigned int flags)
 	return 1;
 }
 
-GPWNAPI void gpwn_crash_shutdown(void)
+GPWNAPI void crash_shutdown(void)
 {
 	size_t i;
 
@@ -345,12 +345,12 @@ GPWNAPI void gpwn_crash_shutdown(void)
 	g_crash.cb = 0;
 }
 
-GPWNAPI void gpwn_crash_set_callback(gpwn_crash_callback_t cb)
+GPWNAPI void crash_set_callback(gpwn_crash_callback_t cb)
 {
 	g_crash.cb = cb;
 }
 
-GPWNAPI int gpwn_crash_set_dump_file(const char *path)
+GPWNAPI int crash_set_dump_file(const char *path)
 {
 	if (!path || !*path) {
 		g_crash.dump_path[0] = '\0';
@@ -361,7 +361,7 @@ GPWNAPI int gpwn_crash_set_dump_file(const char *path)
 	return 1;
 }
 
-GPWNAPI void gpwn_crash_manual_dump(const char *reason)
+GPWNAPI void crash_manual_dump(const char *reason)
 {
 	int fd;
 
@@ -371,10 +371,10 @@ GPWNAPI void gpwn_crash_manual_dump(const char *reason)
 		fsync(fd);
 		close(fd);
 	}
-	GPWN_LOG("gpwn_crash_manual_dump: %s\n", reason ? reason : "manual");
+	GPWN_LOG("crash_manual_dump: %s\n", reason ? reason : "manual");
 }
 
-GPWNAPI int gpwn_crash_is_active(void)
+GPWNAPI int crash_is_active(void)
 {
 	return g_crash.active;
 }

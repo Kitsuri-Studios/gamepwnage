@@ -26,7 +26,7 @@
 
 GPWNAPI void clear_cache(void *start, void *end)
 {
-    // Flush instruction cache so patched code is visible to the CPU.
+    // data writes do not invalidate the insn cache. the cpu can still run the old bytes.
     if (!start || !end || (uintptr_t)end <= (uintptr_t)start)
         return;
 #if defined(__GNUC__) || defined(__clang__)
@@ -39,14 +39,13 @@ GPWNAPI void clear_cache(void *start, void *end)
 
 GPWNAPI bool write_mem(void *dest, void *src, size_t len)
 {
-    // Get the system page size so we can align the destination.
+    // mprotect is page sized. the write may start mid page.
     size_t page_size = sysconf(_SC_PAGESIZE);
-    // Calculate the page aligned address and span that covers the write.
     uintptr_t addr = (uintptr_t)dest;
     uintptr_t aligned_addr = addr & ~(page_size - 1);
     size_t aligned_size = ((addr + len + page_size - 1)
         & ~(page_size - 1)) - aligned_addr;
-    // Look up the current protection for that page range.
+    // old prot has to be restored, so read it before the write
     int old_protection = get_prot(aligned_addr);
     if(old_protection == -1)
     {
@@ -55,7 +54,7 @@ GPWNAPI bool write_mem(void *dest, void *src, size_t len)
         return false;
     }
 
-    // Make the page writable when it is not already.
+    // code pages are not writable. keep exec if it was already executable.
     if(!(old_protection & PROT_WRITE)) {
         int want = (old_protection & PROT_EXEC)
             ? (PROT_READ | PROT_WRITE | PROT_EXEC)
@@ -69,7 +68,7 @@ GPWNAPI bool write_mem(void *dest, void *src, size_t len)
     memcpy(dest, src, len);
     if (old_protection & PROT_EXEC)
         clear_cache(dest, (uint8_t *)dest + len);
-    // Put the original protection back after the write.
+    // a page left writable stays open to later corruption
     if(!(old_protection & PROT_WRITE)) {
         if (mprotect((void *)aligned_addr, aligned_size, old_protection) == -1) {
             GPWN_LOG("write_mem() warning at address %p :"
@@ -82,7 +81,7 @@ GPWNAPI bool write_mem(void *dest, void *src, size_t len)
 
 GPWNAPI bool write_mem_expect(void *dest, void *src, size_t len, const void *expect)
 {
-    // Only write when the current bytes still match what we expect.
+    // another writer may have won the race. do not patch bytes we do not recognize.
     if (!dest || !src || !len || !expect)
         return false;
     uint8_t stack_buf[64];
@@ -102,13 +101,12 @@ GPWNAPI bool write_mem_expect(void *dest, void *src, size_t len, const void *exp
 }
 GPWNAPI bool read_mem(void *dest, void *src, size_t len)
 {
-    // Get the system page size so we can align the source.
+    // mprotect is page sized. the read may start mid page.
     size_t page_size = sysconf(_SC_PAGESIZE);
-    // Calculate the page aligned address and span that covers the read.
     uintptr_t addr = (uintptr_t)src;
     uintptr_t aligned_addr = addr & ~(page_size - 1);
     size_t aligned_size = ((addr + len + page_size - 1) & ~(page_size - 1)) - aligned_addr;
-    // Look up the current protection for that page range.
+    // some maps are not readable until we add PROT_READ
     int old_protection = get_prot(aligned_addr);
     if(old_protection == -1)
     {
@@ -116,7 +114,7 @@ GPWNAPI bool read_mem(void *dest, void *src, size_t len)
             " couldn't retrive memory protection.\n", (void*)addr);
         return false;
     }
-    // Make sure the page is readable before copying from it.
+    // a page without read faults the copy add read, do not drop the other bits.
     if (mprotect((void *)aligned_addr, aligned_size,
             old_protection | PROT_READ) == -1) {
         GPWN_LOG("read_mem() failed at address %p :"
@@ -124,7 +122,7 @@ GPWNAPI bool read_mem(void *dest, void *src, size_t len)
         return false;
     }
     memcpy(dest, src, len);
-    // Restore the original protection when we had to change it.
+    // only restore if we added read an already readable page was left alone.
     if((old_protection & PROT_READ) != PROT_READ) {
         if (mprotect((void *)aligned_addr, aligned_size, old_protection) == -1) {
             GPWN_LOG("read_mem() warning at address %p :"
@@ -135,7 +133,7 @@ GPWNAPI bool read_mem(void *dest, void *src, size_t len)
 }
 GPWNAPI uintptr_t get_addr(uintptr_t Baseaddr, uintptr_t offsets[], int TotalOffset)
 {
-    // Walk a pointer chain by applying each offset in order.
+    // each step is a load then an add, null in the chain means the pointer is dead.
     if (!Baseaddr || !offsets || TotalOffset <= 0)
         return 0;
 
@@ -153,7 +151,7 @@ GPWNAPI uintptr_t get_addr(uintptr_t Baseaddr, uintptr_t offsets[], int TotalOff
     return Address;
 }
 
-static void *gpwn_mmap_slot(uintptr_t slot, size_t size, int prot,
+static void *mmap_slot(uintptr_t slot, size_t size, int prot,
     int *noreplace_ok)
 {
 #if defined(MAP_FIXED_NOREPLACE)
@@ -184,7 +182,7 @@ GPWNAPI void *mmap_near(void *hint, size_t size, int prot) {
     void *tried[8];
     int ntried = 0;
     int noreplace_ok = 1;
-    // Prefer fixed noreplace mapping into free gaps we already found.
+    // noreplace fails instead of clobbering a map that appeared in the gap
     while (ntried < 8) {
         void *unmapped = find_unmapped_skip((void *)aligned_addr,
             aligned_size, tried, ntried);
@@ -192,7 +190,7 @@ GPWNAPI void *mmap_near(void *hint, size_t size, int prot) {
             break;
         uintptr_t slot = (uintptr_t)unmapped & ~(page_size - 1);
         tried[ntried++] = (void *)slot;
-        void *p = gpwn_mmap_slot(slot, aligned_size, prot, &noreplace_ok);
+        void *p = mmap_slot(slot, aligned_size, prot, &noreplace_ok);
         if (p != MAP_FAILED)
             return p;
         if (!noreplace_ok)
@@ -200,7 +198,7 @@ GPWNAPI void *mmap_near(void *hint, size_t size, int prot) {
 
     }
     if (!noreplace_ok) {
-        // Fall back to MAP_FIXED when noreplace is not supported here.
+        // older kernels have no noreplace, fixed is the only way to ask for that gap.
         void *unmapped = find_unmapped((void *)aligned_addr, aligned_size);
         if (unmapped) {
             uintptr_t nearby = (uintptr_t)unmapped & ~(page_size - 1);
@@ -210,6 +208,6 @@ GPWNAPI void *mmap_near(void *hint, size_t size, int prot) {
                 return p;
         }
     }
-    // Last resort is a normal anonymous mapping anywhere the kernel picks.
+    // a far page still works for an absolute jump a near one is only needed for short branches.
     return mmap(NULL, aligned_size, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 }

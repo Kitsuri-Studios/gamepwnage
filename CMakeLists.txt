@@ -62,6 +62,16 @@ set(GAMEPWNAGE_SOURCES
     src/bknd/signal_hook.c
     src/bknd/crash.c
     src/bknd/backtrace.c
+    src/bknd/xref.c
+    src/bknd/fnwalk.c
+    src/bknd/derive.c
+    src/arch/decode_host.c
+    src/arch/aarch64/decode_aarch64.c
+    src/arch/aarch64/prologue_aarch64.c
+    src/arch/arm/decode_arm.c
+    src/arch/arm/prologue_arm.c
+    src/arch/x86/decode_x86.c
+    src/arch/x86/prologue_x86.c
 )
 
 set(GAMEPWNAGE_HEADERS
@@ -79,6 +89,19 @@ set(GAMEPWNAGE_HEADERS
     include/gamepwnage/reloc.h
     include/gamepwnage/multihook.h
     include/gamepwnage/gpwn_signal.h
+    include/gamepwnage/xref.h
+    include/gamepwnage/fnwalk.h
+    include/gamepwnage/derive.h
+)
+
+set(GAMEPWNAGE_ARCH_HEADERS
+    include/gamepwnage/arch/decode.h
+    include/gamepwnage/arch/aarch64_decode.h
+    include/gamepwnage/arch/aarch64_prologue.h
+    include/gamepwnage/arch/arm_decode.h
+    include/gamepwnage/arch/arm_prologue.h
+    include/gamepwnage/arch/x86_decode.h
+    include/gamepwnage/arch/x86_prologue.h
 )
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
@@ -151,6 +174,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
     target_compile_definitions(gamepwnage PRIVATE _GNU_SOURCE)
 endif()
 
+find_package(Threads REQUIRED)
+target_link_libraries(gamepwnage PRIVATE Threads::Threads)
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(gamepwnage PRIVATE dl)
 endif()
@@ -172,6 +198,11 @@ install(
         ${CMAKE_CURRENT_BINARY_DIR}/include/gamepwnage/config.h
         ${GAMEPWNAGE_HEADERS}
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/gamepwnage
+)
+
+install(
+    FILES ${GAMEPWNAGE_ARCH_HEADERS}
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/gamepwnage/arch
 )
 
 install(

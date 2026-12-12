@@ -99,11 +99,11 @@ static int test_pac_strip_hook(void)
 {
 	void *raw = (void *)victim_add;
 	void *tagged = (void *)((uintptr_t)raw | (0xABull << 56));
-	void *stripped = gpwn_pac_strip(tagged);
+	void *stripped = pac_strip(tagged);
 	hook_handle *h;
 
 	TEST_REQUIRE(stripped == raw, "pac strip top-byte");
-	TEST_REQUIRE(gpwn_pac_strip(raw) == raw, "pac strip clean");
+	TEST_REQUIRE(pac_strip(raw) == raw, "pac strip clean");
 	g_hook_hits = 0;
 	g_pac_orig = 0;
 	h = hook_addr(tagged, (void *)hook_pac_add, (void **)&g_pac_orig, 0);

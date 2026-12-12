@@ -4,10 +4,10 @@
 	.text
 	.align 2
 
-	.global gpwn_thumb_cbz
+	.global thumb_cbz
 	.thumb_func
-	.type gpwn_thumb_cbz, %function
-gpwn_thumb_cbz:
+	.type thumb_cbz, %function
+thumb_cbz:
 	cbz	r0, 1f
 	adds	r0, #3
 	bx	lr
@@ -18,12 +18,12 @@ gpwn_thumb_cbz:
 	nop
 	nop
 	nop
-	.size gpwn_thumb_cbz, .-gpwn_thumb_cbz
+	.size thumb_cbz, .-thumb_cbz
 
-	.global gpwn_thumb_adrw
+	.global thumb_adrw
 	.thumb_func
-	.type gpwn_thumb_adrw, %function
-gpwn_thumb_adrw:
+	.type thumb_adrw, %function
+thumb_adrw:
 	ldr	r1, =gpwn_thumb_adrw_pool
 	ldr	r1, [r1]
 	adds	r0, r0, r1
@@ -38,12 +38,12 @@ gpwn_thumb_adrw:
 	nop
 	nop
 	.ltorg
-	.size gpwn_thumb_adrw, .-gpwn_thumb_adrw
+	.size thumb_adrw, .-thumb_adrw
 
-	.global gpwn_thumb_ldrw
+	.global thumb_ldrw
 	.thumb_func
-	.type gpwn_thumb_ldrw, %function
-gpwn_thumb_ldrw:
+	.type thumb_ldrw, %function
+thumb_ldrw:
 	ldr	r1, =gpwn_thumb_ldrw_pool
 	ldr	r1, [r1]
 	adds	r0, r0, r1
@@ -57,7 +57,7 @@ gpwn_thumb_ldrw:
 	nop
 	nop
 	.ltorg
-	.size gpwn_thumb_ldrw, .-gpwn_thumb_ldrw
+	.size thumb_ldrw, .-thumb_ldrw
 
 	.section .note.GNU-stack,"",%progbits
 

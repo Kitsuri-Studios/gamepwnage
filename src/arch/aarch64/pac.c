@@ -42,19 +42,19 @@
 #define HWCAP_PACA (1ULL << 30)
 #endif
 
-uintptr_t gpwn_xpaci(uintptr_t x);
+uintptr_t xpaci(uintptr_t x);
 
-static uintptr_t gpwn_va_canon(uintptr_t x)
+static uintptr_t va_canon(uintptr_t x)
 {
 	return x & 0x0000ffffffffffffull;
 }
 
-static void gpwn_try_xpaci(void)
+static void try_xpaci(void)
 {
-	(void)gpwn_xpaci(0x1234);
+	(void)xpaci(0x1234);
 }
 
-static int gpwn_cpu_has_paca(void)
+static int cpu_has_paca(void)
 {
 	static int cached = -1;
 
@@ -71,11 +71,11 @@ static int gpwn_cpu_has_paca(void)
 #else
 	return cached;
 #endif
-	cached = gpwn_sigill_probe(gpwn_try_xpaci) ? 1 : 0;
+	cached = sigill_probe(try_xpaci) ? 1 : 0;
 	return cached;
 }
 
-GPWNAPI void *gpwn_pac_strip(void *p)
+GPWNAPI void *pac_strip(void *p)
 {
 	uintptr_t x;
 
@@ -85,9 +85,9 @@ GPWNAPI void *gpwn_pac_strip(void *p)
 	return ptrauth_strip(p, ptrauth_key_asia);
 #endif
 	x = (uintptr_t)p;
-	if (gpwn_cpu_has_paca())
-		x = gpwn_xpaci(x);
-	return (void *)gpwn_va_canon(x);
+	if (cpu_has_paca())
+		x = xpaci(x);
+	return (void *)va_canon(x);
 }
 
 #endif

@@ -189,14 +189,14 @@ static bool mjump_write(void *page, uintptr_t dst, int is_thumb)
     size_t len = 0;
 #if defined(__aarch64__)
     (void)is_thumb;
-    if (!gpwn_reloc_aarch64_emit_jumpback(b, sizeof(b), &len, dst))
+    if (!reloc_aarch64_emit_jumpback(b, sizeof(b), &len, dst))
         return false;
 #elif defined(__arm__)
-    if (!gpwn_reloc_arm_emit_jumpback(b, sizeof(b), &len, dst, is_thumb))
+    if (!reloc_arm_emit_jumpback(b, sizeof(b), &len, dst, is_thumb))
         return false;
 #elif defined(__x86_64__) || defined(__amd64__) || defined(__i386__) || defined(__x86__)
     (void)is_thumb;
-    len = gpwn_x86_emit_abs_jump(b, dst);
+    len = x86_emit_abs_jump(b, dst);
     if (!len)
         return false;
 #endif
@@ -212,22 +212,22 @@ static bool morig_build(void *page, uintptr_t site, const uint8_t *bytes,
 #if defined(__aarch64__)
     gpwn_reloc_result rr;
     (void)is_thumb;
-    if (!gpwn_reloc_aarch64(site, bytes, len, b, sizeof(b), &rr))
+    if (!reloc_aarch64(site, bytes, len, b, sizeof(b), &rr))
         return false;
     if (rr.orig_size != len)
         return false;
     size_t t = rr.reloc_size;
-    if (!gpwn_reloc_aarch64_emit_jumpback(b, sizeof(b), &t, site + rr.orig_size))
+    if (!reloc_aarch64_emit_jumpback(b, sizeof(b), &t, site + rr.orig_size))
         return false;
     return write_mem(page, b, t);
 #elif defined(__arm__)
     gpwn_reloc_result rr;
-    if (!gpwn_reloc_arm(site, bytes, len, is_thumb, b, sizeof(b), &rr))
+    if (!reloc_arm(site, bytes, len, is_thumb, b, sizeof(b), &rr))
         return false;
     if (rr.orig_size != len)
         return false;
     size_t t = rr.reloc_size;
-    if (!gpwn_reloc_arm_emit_jumpback(b, sizeof(b), &t,
+    if (!reloc_arm_emit_jumpback(b, sizeof(b), &t,
         site + rr.orig_size, is_thumb))
         return false;
     return write_mem(page, b, t);
@@ -236,9 +236,9 @@ static bool morig_build(void *page, uintptr_t site, const uint8_t *bytes,
     if (len + 16 > sizeof(b))
         return false;
     memcpy(b, bytes, len);
-    if (!gpwn_x86_reloc(b, (uintptr_t)page, bytes, site, len, GPWN_X86_64BIT))
+    if (!x86_reloc(b, (uintptr_t)page, bytes, site, len, GPWN_X86_64BIT))
         return false;
-    size_t j = gpwn_x86_emit_abs_jump(b + len, site + len);
+    size_t j = x86_emit_abs_jump(b + len, site + len);
     if (!j)
         return false;
     return write_mem(page, b, len + j);
@@ -286,7 +286,7 @@ static bool site_patch(gpwn_site *s, void *dst)
         return write_mem(s->site, b, s->leg);
     }
     // far disp: abs shell (push/ret on ia32, FF25+ptr on x64)
-    size_t n = gpwn_x86_emit_abs_jump(b, (uintptr_t)dst);
+    size_t n = x86_emit_abs_jump(b, (uintptr_t)dst);
     if (!n || n > s->leg)
         return false;
     memset(b + n, 0x90, s->leg - n);
@@ -357,19 +357,19 @@ static void drop_site_locked(gpwn_site *s)
     free(s);
 }
 
-GPWNAPI bool gpwn_multi_supported(void)
+GPWNAPI bool multi_supported(void)
 {
     return true;
 }
 
-GPWNAPI hook_handle *gpwn_multi_hook(void *address, void *fake,
+GPWNAPI hook_handle *multi_hook(void *address, void *fake,
     void **original_func, int flags)
 {
     if (!address || !fake || !original_func)
         return 0;
     (void)flags;
-    address = gpwn_pac_strip(address);
-    fake = gpwn_pac_strip(fake);
+    address = pac_strip(address);
+    fake = pac_strip(fake);
 
     size_t ps = (size_t)sysconf(_SC_PAGESIZE);
     pthread_mutex_lock(&mtx);
@@ -435,7 +435,7 @@ GPWNAPI hook_handle *gpwn_multi_hook(void *address, void *fake,
     size_t shellen = 0;
     int is_foreign = sniff_prev(live, (uintptr_t)site, is_thumb, &foreign, &shellen);
     if (is_foreign)
-        foreign = (uintptr_t)gpwn_pac_strip((void *)foreign);
+        foreign = (uintptr_t)pac_strip((void *)foreign);
 
     size_t leg = site_leg(site, is_thumb);
 #if defined(__x86_64__) || defined(__amd64__) || defined(__i386__) || defined(__x86__)
@@ -445,7 +445,7 @@ GPWNAPI hook_handle *gpwn_multi_hook(void *address, void *fake,
 
         size_t acc = 0;
         while (acc < 5) {
-            size_t l = gpwn_x86_insn_len(live + acc, sizeof(live) - acc, GPWN_X86_64BIT);
+            size_t l = x86_insn_len(live + acc, sizeof(live) - acc, GPWN_X86_64BIT);
             if (!l || acc + l > sizeof(live))
                 break;
             acc += l;
@@ -461,7 +461,7 @@ GPWNAPI hook_handle *gpwn_multi_hook(void *address, void *fake,
         leg = shellen ? shellen : site_leg(site, is_thumb);
     } else if (is_thumb) {
         size_t need = ((uintptr_t)site & 2) ? 10 : 8;
-        leg = gpwn_thumb_steal_len(live, need, sizeof(live));
+        leg = thumb_steal_len(live, need, sizeof(live));
         if (!leg) {
             pthread_mutex_unlock(&mtx);
             return 0;
@@ -497,7 +497,7 @@ GPWNAPI hook_handle *gpwn_multi_hook(void *address, void *fake,
             if (leg < need) {
                 size_t acc = 0;
                 while (acc < need) {
-                    size_t l = gpwn_x86_insn_len(live + acc, sizeof(live) - acc,
+                    size_t l = x86_insn_len(live + acc, sizeof(live) - acc,
                         GPWN_X86_64BIT);
                     if (!l || acc + l > sizeof(live))
                         break;
@@ -606,7 +606,7 @@ static bool delete_locked(hook_handle *h)
     return true;
 }
 
-GPWNAPI bool gpwn_multi_delete(hook_handle *h)
+GPWNAPI bool multi_delete(hook_handle *h)
 {
     if (!h)
         return false;
@@ -616,7 +616,7 @@ GPWNAPI bool gpwn_multi_delete(hook_handle *h)
     return r;
 }
 
-GPWNAPI bool gpwn_multi_enable(hook_handle *h)
+GPWNAPI bool multi_enable(hook_handle *h)
 {
     if (!h || !h->mchained)
         return false;
@@ -627,7 +627,7 @@ GPWNAPI bool gpwn_multi_enable(hook_handle *h)
     return true;
 }
 
-GPWNAPI bool gpwn_multi_disable(hook_handle *h)
+GPWNAPI bool multi_disable(hook_handle *h)
 {
     if (!h || !h->mchained)
         return false;
@@ -642,15 +642,15 @@ static gpwn_site *lookup_locked(void *address)
 {
 #if defined(__arm__)
     int is_thumb = GPWN_IS_THUMB_ADDR(address) ? 1 : 0;
-    void *site = GPWN_STRIP_THUMB(gpwn_pac_strip(address));
+    void *site = GPWN_STRIP_THUMB(pac_strip(address));
 #else
     int is_thumb = 0;
-    void *site = gpwn_pac_strip(address);
+    void *site = pac_strip(address);
 #endif
     return find_locked(site, is_thumb);
 }
 
-GPWNAPI void gpwn_multi_enable_all(void *address)
+GPWNAPI void multi_enable_all(void *address)
 {
     if (!address)
         return;
@@ -664,7 +664,7 @@ GPWNAPI void gpwn_multi_enable_all(void *address)
     pthread_mutex_unlock(&mtx);
 }
 
-GPWNAPI void gpwn_multi_disable_all(void *address)
+GPWNAPI void multi_disable_all(void *address)
 {
     if (!address)
         return;
@@ -678,7 +678,7 @@ GPWNAPI void gpwn_multi_disable_all(void *address)
     pthread_mutex_unlock(&mtx);
 }
 
-GPWNAPI void gpwn_multi_delete_all(void *address)
+GPWNAPI void multi_delete_all(void *address)
 {
     if (!address)
         return;
@@ -693,7 +693,7 @@ GPWNAPI void gpwn_multi_delete_all(void *address)
     pthread_mutex_unlock(&mtx);
 }
 
-GPWNAPI int gpwn_multi_count(hook_handle *h)
+GPWNAPI int multi_count(hook_handle *h)
 {
     if (!h || !h->mchained || !h->msite)
         return 0;
@@ -711,7 +711,7 @@ GPWNAPI int gpwn_multi_count(hook_handle *h)
     return r;
 }
 
-GPWNAPI int gpwn_multi_total(void *address)
+GPWNAPI int multi_total(void *address)
 {
     if (!address)
         return 0;
@@ -722,7 +722,7 @@ GPWNAPI int gpwn_multi_total(void *address)
     return r;
 }
 
-GPWNAPI hook_handle *gpwn_multi_last(void *address)
+GPWNAPI hook_handle *multi_last(void *address)
 {
     if (!address)
         return 0;
@@ -733,21 +733,21 @@ GPWNAPI hook_handle *gpwn_multi_last(void *address)
     return r;
 }
 
-GPWNAPI hook_handle *gpwn_multi_prev(hook_handle *h)
+GPWNAPI hook_handle *multi_prev(hook_handle *h)
 {
     if (!h || !h->mchained)
         return 0;
     return h->mprev;
 }
 
-GPWNAPI hook_handle *gpwn_multi_next(hook_handle *h)
+GPWNAPI hook_handle *multi_next(hook_handle *h)
 {
     if (!h || !h->mchained)
         return 0;
     return h->mnext;
 }
 
-GPWNAPI void *gpwn_multi_old_func(hook_handle *h)
+GPWNAPI void *multi_old_func(hook_handle *h)
 {
     if (!h || !h->mchained || !h->msite)
         return 0;
@@ -762,7 +762,7 @@ GPWNAPI void *gpwn_multi_old_func(hook_handle *h)
     return r;
 }
 
-GPWNAPI void *gpwn_multi_orig_func(hook_handle *h)
+GPWNAPI void *multi_orig_func(hook_handle *h)
 {
     if (!h || !h->mchained || !h->msite)
         return 0;
@@ -773,7 +773,7 @@ GPWNAPI void *gpwn_multi_orig_func(hook_handle *h)
     return r;
 }
 
-GPWNAPI uint8_t *gpwn_multi_backups(hook_handle *h, size_t *len)
+GPWNAPI uint8_t *multi_backups(hook_handle *h, size_t *len)
 {
     if (!h || !h->mchained || !h->msite)
         return 0;
@@ -788,12 +788,12 @@ GPWNAPI uint8_t *gpwn_multi_backups(hook_handle *h, size_t *len)
 
 #else
 
-GPWNAPI bool gpwn_multi_supported(void)
+GPWNAPI bool multi_supported(void)
 {
     return false;
 }
 
-GPWNAPI hook_handle *gpwn_multi_hook(void *address, void *fake,
+GPWNAPI hook_handle *multi_hook(void *address, void *fake,
     void **original_func, int flags)
 {
     (void)address;
@@ -803,82 +803,82 @@ GPWNAPI hook_handle *gpwn_multi_hook(void *address, void *fake,
     return 0;
 }
 
-GPWNAPI bool gpwn_multi_enable(hook_handle *h)
+GPWNAPI bool multi_enable(hook_handle *h)
 {
     (void)h;
     return false;
 }
 
-GPWNAPI bool gpwn_multi_disable(hook_handle *h)
+GPWNAPI bool multi_disable(hook_handle *h)
 {
     (void)h;
     return false;
 }
 
-GPWNAPI bool gpwn_multi_delete(hook_handle *h)
+GPWNAPI bool multi_delete(hook_handle *h)
 {
     (void)h;
     return false;
 }
 
-GPWNAPI void gpwn_multi_enable_all(void *address)
+GPWNAPI void multi_enable_all(void *address)
 {
     (void)address;
 }
 
-GPWNAPI void gpwn_multi_disable_all(void *address)
+GPWNAPI void multi_disable_all(void *address)
 {
     (void)address;
 }
 
-GPWNAPI void gpwn_multi_delete_all(void *address)
+GPWNAPI void multi_delete_all(void *address)
 {
     (void)address;
 }
 
-GPWNAPI int gpwn_multi_count(hook_handle *h)
+GPWNAPI int multi_count(hook_handle *h)
 {
     (void)h;
     return 0;
 }
 
-GPWNAPI int gpwn_multi_total(void *address)
+GPWNAPI int multi_total(void *address)
 {
     (void)address;
     return 0;
 }
 
-GPWNAPI hook_handle *gpwn_multi_last(void *address)
+GPWNAPI hook_handle *multi_last(void *address)
 {
     (void)address;
     return 0;
 }
 
-GPWNAPI hook_handle *gpwn_multi_prev(hook_handle *h)
+GPWNAPI hook_handle *multi_prev(hook_handle *h)
 {
     (void)h;
     return 0;
 }
 
-GPWNAPI hook_handle *gpwn_multi_next(hook_handle *h)
+GPWNAPI hook_handle *multi_next(hook_handle *h)
 {
     (void)h;
     return 0;
 }
 
-GPWNAPI void *gpwn_multi_old_func(hook_handle *h)
+GPWNAPI void *multi_old_func(hook_handle *h)
 {
     (void)h;
     return 0;
 }
 
-GPWNAPI void *gpwn_multi_orig_func(hook_handle *h)
+GPWNAPI void *multi_orig_func(hook_handle *h)
 {
     (void)h;
     return 0;
 }
 
-GPWNAPI uint8_t *gpwn_multi_backups(hook_handle *h, size_t *len)
+GPWNAPI uint8_t *multi_backups(hook_handle *h, size_t *len)
 {
     (void)h;
     (void)len;

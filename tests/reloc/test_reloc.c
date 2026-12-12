@@ -12,7 +12,7 @@ static int test_a64_emit_jumpback(void)
 	uint8_t out[64];
 	size_t len = 0;
 
-	TEST_REQUIRE(gpwn_reloc_aarch64_emit_jumpback(out, sizeof(out), &len,
+	TEST_REQUIRE(reloc_aarch64_emit_jumpback(out, sizeof(out), &len,
 		0x1000), "a64 jumpback");
 	TEST_REQUIRE(len >= 16, "a64 jumpback len");
 	return 0;
@@ -25,7 +25,7 @@ static int test_a64_reloc_plain(void)
 	gpwn_reloc_result rr;
 
 	memset(&rr, 0, sizeof(rr));
-	TEST_REQUIRE(gpwn_reloc_aarch64((uintptr_t)src, src, 8, out, sizeof(out), &rr),
+	TEST_REQUIRE(reloc_aarch64((uintptr_t)src, src, 8, out, sizeof(out), &rr),
 		"a64 reloc plain");
 	TEST_REQUIRE(rr.orig_size == 8 && rr.reloc_size >= 8, "a64 reloc sizes");
 	return 0;
@@ -42,11 +42,11 @@ static int test_arm_emit_jumpback(void)
 	uint8_t out[64];
 	size_t len = 0;
 
-	TEST_REQUIRE(gpwn_reloc_arm_emit_jumpback(out, sizeof(out), &len, 0x1000, 0),
+	TEST_REQUIRE(reloc_arm_emit_jumpback(out, sizeof(out), &len, 0x1000, 0),
 		"a32 jumpback");
 	TEST_REQUIRE(len >= 8, "a32 jumpback len");
 	len = 0;
-	TEST_REQUIRE(gpwn_reloc_arm_emit_jumpback(out, sizeof(out), &len, 0x1001, 1),
+	TEST_REQUIRE(reloc_arm_emit_jumpback(out, sizeof(out), &len, 0x1001, 1),
 		"thumb jumpback");
 	TEST_REQUIRE(len >= 8, "thumb jumpback len");
 	return 0;
@@ -55,7 +55,7 @@ static int test_arm_emit_jumpback(void)
 static int test_arm_steal_len(void)
 {
 	uint16_t src[8] = {0xbf00, 0xbf00, 0xbf00, 0xbf00, 0xbf00, 0xbf00, 0xbf00, 0xbf00};
-	size_t n = gpwn_thumb_steal_len(src, 8, sizeof(src));
+	size_t n = thumb_steal_len(src, 8, sizeof(src));
 
 	TEST_REQUIRE(n >= 8, "thumb steal len");
 	return 0;
@@ -74,7 +74,7 @@ static int test_x86_reloc_branch(void)
 	uint8_t out[5] = {0};
 	int32_t rel = 0;
 
-	TEST_REQUIRE(gpwn_x86_reloc(out, 0x2000, src, 0x1000, 5, 1), "x86 reloc jmp");
+	TEST_REQUIRE(x86_reloc(out, 0x2000, src, 0x1000, 5, 1), "x86 reloc jmp");
 	memcpy(&rel, out + 1, 4);
 	TEST_REQUIRE(rel == (int32_t)(0x1000 - 0x2000), "x86 reloc jmp slide");
 	return 0;

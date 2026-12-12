@@ -20,16 +20,16 @@ static void on_usr1(int sig, siginfo_t *info, void *ucontext)
 
 static int nested_frame(void **frames, int max)
 {
-	return gpwn_backtrace(frames, max);
+	return backtrace(frames, max);
 }
 
 static int test_signal_hook(void)
 {
 	g_usr1_hit = 0;
-	TEST_REQUIRE(gpwn_signal_hook(SIGUSR1, on_usr1), "hook usr1");
+	TEST_REQUIRE(signal_hook(SIGUSR1, on_usr1), "hook usr1");
 	raise(SIGUSR1);
 	TEST_REQUIRE(g_usr1_hit == 1, "usr1 not hit");
-	TEST_REQUIRE(gpwn_signal_unhook(SIGUSR1), "unhook usr1");
+	TEST_REQUIRE(signal_unhook(SIGUSR1), "unhook usr1");
 	return 0;
 }
 
@@ -41,7 +41,7 @@ static int test_bt(void)
 
 	n = nested_frame(frames, 32);
 	TEST_REQUIRE(n > 0, "backtrace empty");
-	TEST_REQUIRE(gpwn_format_frame(frames[0], buf, sizeof(buf)), "format frame");
+	TEST_REQUIRE(format_frame(frames[0], buf, sizeof(buf)), "format frame");
 	TEST_REQUIRE(buf[0] != '\0', "format empty");
 	return 0;
 }
@@ -55,12 +55,12 @@ static int test_crash_init(void)
 	TEST_REQUIRE(fd >= 0, "mkstemp");
 	close(fd);
 
-	TEST_REQUIRE(gpwn_crash_init(GPWN_CRASH_ALTSTACK | GPWN_CRASH_CHAIN), "crash init");
-	TEST_REQUIRE(gpwn_crash_is_active(), "crash not active");
-	TEST_REQUIRE(gpwn_crash_set_dump_file(path), "dump file");
-	gpwn_crash_manual_dump("tester");
-	gpwn_crash_shutdown();
-	TEST_REQUIRE(!gpwn_crash_is_active(), "crash still active");
+	TEST_REQUIRE(crash_init(GPWN_CRASH_ALTSTACK | GPWN_CRASH_CHAIN), "crash init");
+	TEST_REQUIRE(crash_is_active(), "crash not active");
+	TEST_REQUIRE(crash_set_dump_file(path), "dump file");
+	crash_manual_dump("tester");
+	crash_shutdown();
+	TEST_REQUIRE(!crash_is_active(), "crash still active");
 	unlink(path);
 	return 0;
 }
@@ -71,7 +71,7 @@ static void probe_nop(void)
 
 static int test_sigill_probe(void)
 {
-	TEST_REQUIRE(gpwn_sigill_probe(probe_nop) == 1, "probe legal fn");
+	TEST_REQUIRE(sigill_probe(probe_nop) == 1, "probe legal fn");
 	return 0;
 }
 

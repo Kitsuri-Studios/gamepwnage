@@ -75,9 +75,9 @@ extern "C" {
 
 #if defined(__aarch64__)
 // Remove a pointer authentication code when the CPU uses one.
-GPWNAPI void *gpwn_pac_strip(void *p);
+GPWNAPI void *pac_strip(void *p);
 #else
-static inline void *gpwn_pac_strip(void *p) { return p; }
+static inline void *pac_strip(void *p) { return p; }
 #endif
 
 #ifdef __cplusplus

@@ -34,21 +34,21 @@ typedef struct {
 
 typedef void (*gpwn_crash_callback_t)(const gpwn_crash_info *info);
 
-GPWNAPI int gpwn_signal_hook(int signum, gpwn_sig_handler_t handler);
-GPWNAPI int gpwn_signal_unhook(int signum);
+GPWNAPI int signal_hook(int signum, gpwn_sig_handler_t handler);
+GPWNAPI int signal_unhook(int signum);
 
-GPWNAPI int gpwn_crash_init(unsigned int flags);
-GPWNAPI void gpwn_crash_shutdown(void);
-GPWNAPI void gpwn_crash_set_callback(gpwn_crash_callback_t cb);
-GPWNAPI int gpwn_crash_set_dump_file(const char *path);
-GPWNAPI void gpwn_crash_manual_dump(const char *reason);
-GPWNAPI int gpwn_crash_is_active(void);
+GPWNAPI int crash_init(unsigned int flags);
+GPWNAPI void crash_shutdown(void);
+GPWNAPI void crash_set_callback(gpwn_crash_callback_t cb);
+GPWNAPI int crash_set_dump_file(const char *path);
+GPWNAPI void crash_manual_dump(const char *reason);
+GPWNAPI int crash_is_active(void);
 
-GPWNAPI int gpwn_backtrace(void **frames, int max);
-GPWNAPI int gpwn_backtrace_from_ucontext(ucontext_t *uc, void **frames, int max);
-GPWNAPI int gpwn_format_frame(void *pc, char *buf, size_t buflen);
+GPWNAPI int backtrace(void **frames, int max);
+GPWNAPI int backtrace_from_ucontext(ucontext_t *uc, void **frames, int max);
+GPWNAPI int format_frame(void *pc, char *buf, size_t buflen);
 
-GPWNAPI int gpwn_sigill_probe(void (*fn)(void));
+GPWNAPI int sigill_probe(void (*fn)(void));
 
 #ifdef __cplusplus
 }

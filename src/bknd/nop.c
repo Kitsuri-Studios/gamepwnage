@@ -25,7 +25,7 @@
 
 GPWNAPI bool patch_nop(void *Address, size_t len)
 {
-    // Pick the architecture nop encoding before we start writing.
+    // a nop from the wrong isa is a real insn and will run
 #if defined(__x86_64__) || defined(__amd64__) || defined(__i386__) || defined(__i686__) || defined(__x86__)
     static const unsigned char nopBytes[] = {0x90};
     static const size_t nopBytes_len = 1;
@@ -33,7 +33,7 @@ GPWNAPI bool patch_nop(void *Address, size_t len)
     static const unsigned char nopBytes[] = {0x1f, 0x20, 0x03, 0xd5};
     static const size_t nopBytes_len = 4;
 #elif defined(__arm__)
-    // Thumb callers pass the thumb bit so strip it before patching.
+    // the thumb bit is not part of the address. patching it writes one byte early.
     int is_thumb = GPWN_IS_THUMB_ADDR(Address);
     Address = GPWN_STRIP_THUMB(Address);
     static const unsigned char nop_a32[] = {0x00, 0x00, 0xa0, 0xe1};
@@ -50,7 +50,7 @@ GPWNAPI bool patch_nop(void *Address, size_t len)
         return false;
     }
 
-    // Align to page boundaries before changing memory protection.
+    // mprotect rejects a range that is not page aligned
     size_t page_size = sysconf(_SC_PAGESIZE);
     uintptr_t addr = (uintptr_t)Address;
     uintptr_t aligned_addr = addr & ~(page_size - 1);
@@ -66,7 +66,7 @@ GPWNAPI bool patch_nop(void *Address, size_t len)
         return false;
     }
 
-    // Fill the range with the chosen nop encoding.
+    // length was rejected unless it is a whole number of nops
     unsigned char *p = (unsigned char *)Address;
     for (size_t n = 0; n < (len / nopBytes_len); n++) {
         for (size_t j = 0; j < nopBytes_len; j++)
@@ -75,7 +75,7 @@ GPWNAPI bool patch_nop(void *Address, size_t len)
     }
     clear_cache(Address, (uint8_t *)Address + len);
 
-    // Restore the original protection after the patch.
+    // leaving the page writable keeps the patch open to later corruption
     if (mprotect((void *)aligned_addr, aligned_size, old_protection) == -1) {
         GPWN_LOG("[X] PatchNop: Error restoring memory protection: %s\n", strerror(errno));
         return false;

@@ -17,8 +17,8 @@
 
 FILE *gpwn_flog = 0;
 
-int gpwn_set_log_file(char *file) {
-	// open path for append and make it the active log sink
+int set_log_file(char *file) {
+	// append so a restart does not wipe the earlier log
 	if(!file || !*file)
 		return 0;
 	FILE *f = fopen(file, "a");

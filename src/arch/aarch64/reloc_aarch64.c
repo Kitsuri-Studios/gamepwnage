@@ -126,7 +126,7 @@ static bool fetch_bytes(uintptr_t addr, uintptr_t src_vmaddr,
     return true;
 }
 
-GPWNAPI bool gpwn_reloc_aarch64(uintptr_t src_vmaddr, const void *src, size_t want_len,
+GPWNAPI bool reloc_aarch64(uintptr_t src_vmaddr, const void *src, size_t want_len,
     uint8_t *out, size_t out_cap, gpwn_reloc_result *res)
 {
     // rewrite PC relative insns so they still work from the trampoline
@@ -326,7 +326,7 @@ GPWNAPI bool gpwn_reloc_aarch64(uintptr_t src_vmaddr, const void *src, size_t wa
 }
 
 // LDR X17 / BR X17 jump back to the insn after the stolen range
-GPWNAPI bool gpwn_reloc_aarch64_emit_jumpback(uint8_t *out, size_t out_cap,
+GPWNAPI bool reloc_aarch64_emit_jumpback(uint8_t *out, size_t out_cap,
     size_t *inout_len, uintptr_t continue_addr)
 {
     if (!out || !inout_len)

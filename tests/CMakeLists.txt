@@ -90,7 +90,111 @@ gpwn_module_test(multihook SOURCES multihook/test_multihook.c NEEDS_VICTIMS)
 gpwn_module_test(reloc SOURCES reloc/test_reloc.c NEEDS_VICTIMS)
 gpwn_module_test(hook86 SOURCES hook86/test_hook86.c)
 gpwn_module_test(signal SOURCES signal/test_signal.c)
+gpwn_module_test(decode SOURCES decode/test_decode.c)
+gpwn_module_test(xref SOURCES xref/test_xref.c)
+gpwn_module_test(fnwalk SOURCES fnwalk/test_fnwalk.c)
+gpwn_module_test(derive SOURCES derive/test_derive.c)
 target_compile_options(gpwn_test_signal PRIVATE -fno-omit-frame-pointer)
+
+# four .so builds so a hunt that only works on one compiler or one opt level fails
+set(GPWN_CF_VICTIM_CPP ${CMAKE_CURRENT_SOURCE_DIR}/derive/victim_cf.cpp)
+set(GPWN_CF_VICTIM_ASM ${CMAKE_CURRENT_SOURCE_DIR}/derive/victim_cf_asm.S)
+set(GPWN_CF_VICTIM_INC ${CMAKE_CURRENT_SOURCE_DIR}/derive)
+
+set(GPWN_CF_SO_FLAGS
+	-shared -fPIC -std=c++17
+	-fvisibility=hidden
+	-fno-inline -fomit-frame-pointer
+	-fno-plt
+	-fno-optimize-sibling-calls
+	-Wl,-Bsymbolic
+	-Wl,-Bsymbolic-functions
+	-Wl,-z,noexecstack
+	-I${GPWN_CF_VICTIM_INC}
+)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64|i686|i386")
+	list(APPEND GPWN_CF_SO_FLAGS -fcf-protection=none)
+endif()
+# add_custom_command does not inherit CMAKE_*_FLAGS_INIT, so i686 needs -m32 here
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "i686|i386")
+	if(NOT CMAKE_CXX_COMPILER MATCHES "i686")
+		list(APPEND GPWN_CF_SO_FLAGS -m32)
+	endif()
+endif()
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm" AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+	list(APPEND GPWN_CF_SO_FLAGS -mthumb)
+endif()
+
+function(gpwn_cf_build_so out_var tag compiler optflag)
+	set(_out ${CMAKE_CURRENT_BINARY_DIR}/libgpwn_cf_${tag}.so)
+	add_custom_command(
+		OUTPUT ${_out}
+		COMMAND ${compiler} ${GPWN_CF_SO_FLAGS} ${optflag}
+			-o ${_out}
+			${GPWN_CF_VICTIM_CPP}
+			${GPWN_CF_VICTIM_ASM}
+		DEPENDS ${GPWN_CF_VICTIM_CPP} ${GPWN_CF_VICTIM_ASM}
+			${GPWN_CF_VICTIM_INC}/victim_cf.hpp
+		COMMENT "cf victim ${tag}"
+		VERBATIM
+	)
+	set(${out_var} ${_out} PARENT_SCOPE)
+endfunction()
+
+set(GPWN_CF_CXX ${CMAKE_CXX_COMPILER})
+find_program(GPWN_CF_CLANG_BIN NAMES clang++)
+set(GPWN_CF_HAVE_CLANG 0)
+if(GPWN_CF_CLANG_BIN AND NOT CMAKE_CROSSCOMPILING)
+	set(GPWN_CF_HAVE_CLANG 1)
+endif()
+
+gpwn_cf_build_so(GPWN_CF_SO_GCC_O0 gcc_O0 ${GPWN_CF_CXX} -O0)
+gpwn_cf_build_so(GPWN_CF_SO_GCC_O2 gcc_O2 ${GPWN_CF_CXX} -O2)
+if(GPWN_CF_HAVE_CLANG)
+	gpwn_cf_build_so(GPWN_CF_SO_CLANG_O0 clang_O0 ${GPWN_CF_CLANG_BIN} -O0)
+	gpwn_cf_build_so(GPWN_CF_SO_CLANG_O2 clang_O2 ${GPWN_CF_CLANG_BIN} -O2)
+else()
+	# no clang / cross: reuse cxx builds so matrix still runs
+	set(GPWN_CF_SO_CLANG_O0 ${GPWN_CF_SO_GCC_O0})
+	set(GPWN_CF_SO_CLANG_O2 ${GPWN_CF_SO_GCC_O2})
+endif()
+
+add_custom_target(gpwn_cf_victims DEPENDS
+	${GPWN_CF_SO_GCC_O0}
+	${GPWN_CF_SO_GCC_O2}
+	${GPWN_CF_SO_CLANG_O0}
+	${GPWN_CF_SO_CLANG_O2}
+)
+
+gpwn_module_test(derive_hunt
+	CXX
+	SOURCES derive/test_derive_hunt.cpp
+)
+set_target_properties(gpwn_test_derive_hunt PROPERTIES
+	CXX_STANDARD 20
+	CXX_STANDARD_REQUIRED ON
+)
+add_dependencies(gpwn_test_derive_hunt gpwn_cf_victims)
+target_include_directories(gpwn_test_derive_hunt PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/derive
+)
+target_compile_definitions(gpwn_test_derive_hunt PRIVATE
+	GPWN_CF_SO_GCC_O0=\"${GPWN_CF_SO_GCC_O0}\"
+	GPWN_CF_SO_GCC_O2=\"${GPWN_CF_SO_GCC_O2}\"
+	GPWN_CF_SO_CLANG_O0=\"${GPWN_CF_SO_CLANG_O0}\"
+	GPWN_CF_SO_CLANG_O2=\"${GPWN_CF_SO_CLANG_O2}\"
+)
+target_compile_options(gpwn_test_derive_hunt PRIVATE -fno-omit-frame-pointer)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+	target_link_libraries(gpwn_test_derive_hunt PRIVATE dl)
+	set_target_properties(gpwn_test_derive_hunt PROPERTIES
+		BUILD_RPATH ${CMAKE_CURRENT_BINARY_DIR}
+		INSTALL_RPATH ${CMAKE_CURRENT_BINARY_DIR}
+	)
+endif()
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64|i686|i386")
+	target_compile_options(gpwn_test_derive_hunt PRIVATE -fcf-protection=none)
+endif()
 
 add_library(gpwn_hard_victims STATIC
 	hard/victim_hard.cpp

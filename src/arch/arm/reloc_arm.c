@@ -500,7 +500,7 @@ static bool reloc_a32(relo_buf *b, uintptr_t pc, uint32_t insn,
     return rb_u32(b, insn);
 }
 
-GPWNAPI bool gpwn_reloc_arm(uintptr_t src_vmaddr, const void *src, size_t want_len,
+GPWNAPI bool reloc_arm(uintptr_t src_vmaddr, const void *src, size_t want_len,
     int is_thumb, uint8_t *out, size_t out_cap, gpwn_reloc_result *res)
 {
     // rewrite PC relative A32 / Thumb insns for the trampoline
@@ -553,7 +553,7 @@ GPWNAPI bool gpwn_reloc_arm(uintptr_t src_vmaddr, const void *src, size_t want_l
 }
 
 // Thumb LDR.W PC [PC] or A32 LDR PC [PC,#-4] jump back after stolen range
-GPWNAPI bool gpwn_reloc_arm_emit_jumpback(uint8_t *out, size_t out_cap,
+GPWNAPI bool reloc_arm_emit_jumpback(uint8_t *out, size_t out_cap,
     size_t *inout_len, uintptr_t continue_addr, int is_thumb)
 {
     if (!out || !inout_len)
@@ -586,7 +586,7 @@ GPWNAPI bool gpwn_reloc_arm_emit_jumpback(uint8_t *out, size_t out_cap,
     return true;
 }
 
-GPWNAPI size_t gpwn_thumb_steal_len(const void *src, size_t min_len, size_t max_len)
+GPWNAPI size_t thumb_steal_len(const void *src, size_t min_len, size_t max_len)
 {
     if (!src || min_len < 2 || max_len < min_len)
         return 0;

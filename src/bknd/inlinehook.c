@@ -43,7 +43,7 @@
 #define GPWN_A64_MODE_MASK (GPWN_AARCH64_LEGACYHOOK | GPWN_AARCH64_MICROHOOK | GPWN_AARCH64_NANOHOOK)
 
 
-static inline int gpwn_a64_write_shell16(void *site, void *dst)
+static inline int a64_write_shell16(void *site, void *dst)
 {
     // fixed 16B shell LDR X17 [PC,#8] BR X17 then absolute target
     uint8_t b[AARCH64_MULTI_HOOKBYTES_LEN];
@@ -56,7 +56,7 @@ static inline int gpwn_a64_write_shell16(void *site, void *dst)
     return write_mem(site, b, sizeof(b));
 }
 
-static inline int gpwn_a64_allowed(int flags)
+static inline int a64_allowed(int flags)
 {
     // expand chosen modes when fallback is allowed
     int modes = flags & GPWN_A64_MODE_MASK;
@@ -92,7 +92,7 @@ static inline uint32_t encode_b(int32_t offset) {
 }
 
 
-static int gpwn_a64_chain_prev(const uint8_t *buf, uintptr_t site,
+static int a64_chain_prev(const uint8_t *buf, uintptr_t site,
     uintptr_t *prev_out, size_t *steal_out)
 {
     // site already hooked recover previous target for chaining
@@ -142,7 +142,7 @@ static int gpwn_a64_chain_prev(const uint8_t *buf, uintptr_t site,
 #define RELOC_OUT_CAP 256
 #define GPWN_ARM_MODE_MASK (GPWN_ARM_LEGACYHOOK | GPWN_ARM_NANOHOOK)
 
-static inline int gpwn_arm_allowed(int flags)
+static inline int arm_allowed(int flags)
 {
     // expand chosen arm modes when fallback is allowed
     int modes = flags & GPWN_ARM_MODE_MASK;
@@ -173,7 +173,7 @@ static inline uint32_t encode_b_a32(int32_t offset) {
 
 #if defined(__x86_64__) || defined(__amd64__) || defined(__i386__) || defined(__x86__)
 static inline size_t x86_instruction_length(const uint8_t *code, size_t max_len, int is_64bit) {
-	return gpwn_x86_insn_len(code, max_len, is_64bit);
+	return x86_insn_len(code, max_len, is_64bit);
 }
 #endif
 
@@ -190,13 +190,13 @@ GPWNAPI hook_handle* hook_addr(void *address, void *fake, void **original_func, 
     // default and legacy only paths use the multi hook site shell
     if (!((flags & GPWN_A64_MODE_MASK)
             & (GPWN_AARCH64_NANOHOOK | GPWN_AARCH64_MICROHOOK)))
-        return gpwn_multi_hook(address, fake, original_func, flags);
+        return multi_hook(address, fake, original_func, flags);
 #else
     // on arm and x86 multi hook owns the classic install
-    return gpwn_multi_hook(address, fake, original_func, flags);
+    return multi_hook(address, fake, original_func, flags);
 #endif
-    address = gpwn_pac_strip(address);
-    fake = gpwn_pac_strip(fake);
+    address = pac_strip(address);
+    fake = pac_strip(fake);
     hook_handle *handle = calloc(1, sizeof(hook_handle));
     if (!handle) {
         GPWN_LOG("hook_addr() error: malloc() failed.: %s\n", strerror(errno));
@@ -244,22 +244,22 @@ GPWNAPI hook_handle* hook_addr(void *address, void *fake, void **original_func, 
         size_t steal = AARCH64_LEGACY_HOOKBYTES_LEN;
         int64_t tdelta = (int64_t)(uintptr_t)handle->trampoline_addr
             - (int64_t)(uintptr_t)patch_addr;
-        int allowed = gpwn_a64_allowed(flags);
+        int allowed = a64_allowed(flags);
 
         {
             uintptr_t prev = 0;
             size_t csteal = 0;
             // already hooked so chain to previous fake instead of reloc
-            if (gpwn_a64_chain_prev(mem_buffer, (uintptr_t)patch_addr, &prev, &csteal)
+            if (a64_chain_prev(mem_buffer, (uintptr_t)patch_addr, &prev, &csteal)
                     && prev) {
-                prev = (uintptr_t)gpwn_pac_strip((void *)prev);
+                prev = (uintptr_t)pac_strip((void *)prev);
                 memcpy(handle->backup, mem_buffer, csteal);
                 handle->rbyte_len = csteal;
                 uint8_t tramp[64];
                 size_t tlen = 0;
 
                 if (csteal == AARCH64_LEGACY_HOOKBYTES_LEN) {
-                    if (!gpwn_reloc_aarch64_emit_jumpback(tramp, sizeof(tramp), &tlen, prev)
+                    if (!reloc_aarch64_emit_jumpback(tramp, sizeof(tramp), &tlen, prev)
                             || !write_mem(handle->trampoline_addr, tramp, tlen)
                             || !arm64_detour((uintptr_t)patch_addr, (uintptr_t)fake,
                                 AARCH64_LEGACY_HOOKBYTES_LEN)) {
@@ -273,9 +273,9 @@ GPWNAPI hook_handle* hook_addr(void *address, void *fake, void **original_func, 
 
                 if (csteal == AARCH64_MULTI_HOOKBYTES_LEN) {
                     // keep 16B multi shell so later jumpbacks stay valid
-                    if (!gpwn_reloc_aarch64_emit_jumpback(tramp, sizeof(tramp), &tlen, prev)
+                    if (!reloc_aarch64_emit_jumpback(tramp, sizeof(tramp), &tlen, prev)
                             || !write_mem(handle->trampoline_addr, tramp, tlen)
-                            || !gpwn_a64_write_shell16((void *)patch_addr, fake)) {
+                            || !a64_write_shell16((void *)patch_addr, fake)) {
                         fail_handle(handle, page_size);
                         return 0;
                     }
@@ -287,7 +287,7 @@ GPWNAPI hook_handle* hook_addr(void *address, void *fake, void **original_func, 
                 if (csteal == AARCH64_MICRO_HOOKBYTES_LEN) {
                     memcpy(tramp, &fake, 8);
                     tlen = 8;
-                    if (!gpwn_reloc_aarch64_emit_jumpback(tramp, sizeof(tramp), &tlen, prev)
+                    if (!reloc_aarch64_emit_jumpback(tramp, sizeof(tramp), &tlen, prev)
                             || !write_mem(handle->trampoline_addr, tramp, tlen)) {
                         fail_handle(handle, page_size);
                         return 0;
@@ -319,13 +319,13 @@ GPWNAPI hook_handle* hook_addr(void *address, void *fake, void **original_func, 
             handle->rbyte_len = steal;
             uint8_t reloc_buf[RELOC_OUT_CAP];
             gpwn_reloc_result rr;
-            if (!gpwn_reloc_aarch64((uintptr_t)patch_addr, mem_buffer, steal,
+            if (!reloc_aarch64((uintptr_t)patch_addr, mem_buffer, steal,
                     reloc_buf, sizeof(reloc_buf), &rr)) {
                 fail_handle(handle, page_size);
                 return 0;
             }
             size_t tlen = rr.reloc_size;
-            if (!gpwn_reloc_aarch64_emit_jumpback(reloc_buf, sizeof(reloc_buf), &tlen,
+            if (!reloc_aarch64_emit_jumpback(reloc_buf, sizeof(reloc_buf), &tlen,
                     (uintptr_t)patch_addr + rr.orig_size)) {
                 fail_handle(handle, page_size);
                 return 0;
@@ -334,7 +334,7 @@ GPWNAPI hook_handle* hook_addr(void *address, void *fake, void **original_func, 
             // tramp jumps to fake first then runs relocated original
             uint8_t tramp[RELOC_OUT_CAP + 32];
             size_t toff = 0;
-            if (!gpwn_reloc_aarch64_emit_jumpback(tramp, sizeof(tramp), &toff, (uintptr_t)fake)) {
+            if (!reloc_aarch64_emit_jumpback(tramp, sizeof(tramp), &toff, (uintptr_t)fake)) {
                 fail_handle(handle, page_size);
                 return 0;
             }
@@ -363,13 +363,13 @@ GPWNAPI hook_handle* hook_addr(void *address, void *fake, void **original_func, 
             handle->rbyte_len = steal;
             uint8_t reloc_buf[RELOC_OUT_CAP];
             gpwn_reloc_result rr;
-            if (!gpwn_reloc_aarch64((uintptr_t)patch_addr, mem_buffer, steal,
+            if (!reloc_aarch64((uintptr_t)patch_addr, mem_buffer, steal,
                     reloc_buf, sizeof(reloc_buf), &rr)) {
                 fail_handle(handle, page_size);
                 return 0;
             }
             size_t tlen = rr.reloc_size;
-            if (!gpwn_reloc_aarch64_emit_jumpback(reloc_buf, sizeof(reloc_buf), &tlen,
+            if (!reloc_aarch64_emit_jumpback(reloc_buf, sizeof(reloc_buf), &tlen,
                     (uintptr_t)patch_addr + rr.orig_size)) {
                 fail_handle(handle, page_size);
                 return 0;
@@ -402,13 +402,13 @@ GPWNAPI hook_handle* hook_addr(void *address, void *fake, void **original_func, 
             handle->rbyte_len = steal;
             uint8_t reloc_buf[RELOC_OUT_CAP];
             gpwn_reloc_result rr;
-            if (!gpwn_reloc_aarch64((uintptr_t)patch_addr, mem_buffer, steal,
+            if (!reloc_aarch64((uintptr_t)patch_addr, mem_buffer, steal,
                     reloc_buf, sizeof(reloc_buf), &rr)) {
                 fail_handle(handle, page_size);
                 return 0;
             }
             size_t tlen = rr.reloc_size;
-            if (!gpwn_reloc_aarch64_emit_jumpback(reloc_buf, sizeof(reloc_buf), &tlen,
+            if (!reloc_aarch64_emit_jumpback(reloc_buf, sizeof(reloc_buf), &tlen,
                     (uintptr_t)patch_addr + rr.orig_size)) {
                 fail_handle(handle, page_size);
                 return 0;
@@ -430,13 +430,13 @@ GPWNAPI hook_handle* hook_addr(void *address, void *fake, void **original_func, 
     {
         int64_t tdelta = (int64_t)(uintptr_t)handle->trampoline_addr
             - (int64_t)(uintptr_t)patch_addr;
-        int allowed = gpwn_arm_allowed(flags);
+        int allowed = arm_allowed(flags);
         size_t steal;
 
         // Thumb needs different steal length and thumb_detour
         if (is_thumb) {
             size_t need = ((uintptr_t)patch_addr & 2) ? 10 : ARM_THUMB_HOOKBYTES_LEN;
-            steal = gpwn_thumb_steal_len(mem_buffer, need,
+            steal = thumb_steal_len(mem_buffer, need,
                 MAX_BUFFERLEN > 32 ? 32 : MAX_BUFFERLEN);
             if (!steal) {
                 GPWN_LOG("hook_addr() error: thumb steal len failed.\n");
@@ -447,13 +447,13 @@ GPWNAPI hook_handle* hook_addr(void *address, void *fake, void **original_func, 
             handle->rbyte_len = steal;
             uint8_t reloc_buf[RELOC_OUT_CAP];
             gpwn_reloc_result rr;
-            if (!gpwn_reloc_arm((uintptr_t)patch_addr, mem_buffer, steal, 1,
+            if (!reloc_arm((uintptr_t)patch_addr, mem_buffer, steal, 1,
                     reloc_buf, sizeof(reloc_buf), &rr)) {
                 fail_handle(handle, page_size);
                 return 0;
             }
             size_t tlen = rr.reloc_size;
-            if (!gpwn_reloc_arm_emit_jumpback(reloc_buf, sizeof(reloc_buf), &tlen,
+            if (!reloc_arm_emit_jumpback(reloc_buf, sizeof(reloc_buf), &tlen,
                     (uintptr_t)patch_addr + rr.orig_size, 1)) {
                 fail_handle(handle, page_size);
                 return 0;
@@ -479,20 +479,20 @@ GPWNAPI hook_handle* hook_addr(void *address, void *fake, void **original_func, 
             handle->rbyte_len = steal;
             uint8_t reloc_buf[RELOC_OUT_CAP];
             gpwn_reloc_result rr;
-            if (!gpwn_reloc_arm((uintptr_t)patch_addr, mem_buffer, steal, 0,
+            if (!reloc_arm((uintptr_t)patch_addr, mem_buffer, steal, 0,
                     reloc_buf, sizeof(reloc_buf), &rr)) {
                 fail_handle(handle, page_size);
                 return 0;
             }
             size_t tlen = rr.reloc_size;
-            if (!gpwn_reloc_arm_emit_jumpback(reloc_buf, sizeof(reloc_buf), &tlen,
+            if (!reloc_arm_emit_jumpback(reloc_buf, sizeof(reloc_buf), &tlen,
                     (uintptr_t)patch_addr + rr.orig_size, 0)) {
                 fail_handle(handle, page_size);
                 return 0;
             }
             uint8_t tramp[RELOC_OUT_CAP + 16];
             size_t toff = 0;
-            if (!gpwn_reloc_arm_emit_jumpback(tramp, sizeof(tramp), &toff, (uintptr_t)fake, 0)) {
+            if (!reloc_arm_emit_jumpback(tramp, sizeof(tramp), &toff, (uintptr_t)fake, 0)) {
                 fail_handle(handle, page_size);
                 return 0;
             }
@@ -520,13 +520,13 @@ GPWNAPI hook_handle* hook_addr(void *address, void *fake, void **original_func, 
             handle->rbyte_len = steal;
             uint8_t reloc_buf[RELOC_OUT_CAP];
             gpwn_reloc_result rr;
-            if (!gpwn_reloc_arm((uintptr_t)patch_addr, mem_buffer, steal, 0,
+            if (!reloc_arm((uintptr_t)patch_addr, mem_buffer, steal, 0,
                     reloc_buf, sizeof(reloc_buf), &rr)) {
                 fail_handle(handle, page_size);
                 return 0;
             }
             size_t tlen = rr.reloc_size;
-            if (!gpwn_reloc_arm_emit_jumpback(reloc_buf, sizeof(reloc_buf), &tlen,
+            if (!reloc_arm_emit_jumpback(reloc_buf, sizeof(reloc_buf), &tlen,
                     (uintptr_t)patch_addr + rr.orig_size, 0)) {
                 fail_handle(handle, page_size);
                 return 0;
@@ -575,7 +575,7 @@ GPWNAPI hook_handle* hook_addr(void *address, void *fake, void **original_func, 
 #endif
                 uint8_t reloc_buf[MAX_BUFFERLEN];
                 memcpy(reloc_buf, mem_buffer, inst_len);
-                if (!gpwn_x86_reloc(reloc_buf, (uintptr_t)handle->trampoline_addr,
+                if (!x86_reloc(reloc_buf, (uintptr_t)handle->trampoline_addr,
                         mem_buffer, (uintptr_t)address, inst_len, is64)) {
                     fail_handle(handle, page_size);
                     return 0;
@@ -630,7 +630,7 @@ GPWNAPI hook_handle* hook_addr(void *address, void *fake, void **original_func, 
             {
                 uint8_t reloc_buf[MAX_BUFFERLEN];
                 memcpy(reloc_buf, mem_buffer, inst_len);
-                if (!gpwn_x86_reloc(reloc_buf,
+                if (!x86_reloc(reloc_buf,
                         (uintptr_t)handle->trampoline_addr + sizeof(void *),
                         mem_buffer, (uintptr_t)address, inst_len, 1)) {
                     fail_handle(handle, page_size);
@@ -662,7 +662,7 @@ GPWNAPI hook_handle* hook_addr(void *address, void *fake, void **original_func, 
             {
                 uint8_t reloc_buf[MAX_BUFFERLEN];
                 memcpy(reloc_buf, mem_buffer, inst_len);
-                if (!gpwn_x86_reloc(reloc_buf, (uintptr_t)handle->trampoline_addr,
+                if (!x86_reloc(reloc_buf, (uintptr_t)handle->trampoline_addr,
                         mem_buffer, (uintptr_t)address, inst_len, 0)) {
                     fail_handle(handle, page_size);
                     return 0;
@@ -674,7 +674,7 @@ GPWNAPI hook_handle* hook_addr(void *address, void *fake, void **original_func, 
             }
             {
                 uint8_t jb[16];
-                size_t jn = gpwn_x86_emit_abs_jump(jb,
+                size_t jn = x86_emit_abs_jump(jb,
                     (uintptr_t)address + inst_len);
                 if (!jn || !write_mem((uint8_t *)handle->trampoline_addr + inst_len,
                         jb, jn)) {
@@ -684,7 +684,7 @@ GPWNAPI hook_handle* hook_addr(void *address, void *fake, void **original_func, 
             }
             {
                 uint8_t shell[16];
-                size_t sn = gpwn_x86_emit_abs_jump(shell, (uintptr_t)fake);
+                size_t sn = x86_emit_abs_jump(shell, (uintptr_t)fake);
                 if (!sn || sn > inst_len) {
                     fail_handle(handle, page_size);
                     return 0;
@@ -709,7 +709,7 @@ GPWNAPI bool rm_hook(hook_handle *handle) {
     if (!handle)
         return 0;
     if (handle->mchained)
-        return gpwn_multi_delete(handle);
+        return multi_delete(handle);
     // put original stolen bytes back before freeing trampoline
     if (handle->rbyte_len && handle->rbyte_len <= sizeof(handle->backup)) {
         if (!write_mem(handle->address, handle->backup, handle->rbyte_len)) {

@@ -110,9 +110,22 @@ else
 LIB_FILE := $(BUILD_DIR)/lib$(LIB_NAME).a
 endif
 
-.PHONY: all static shared clean install
+.PHONY: all static shared clean install test test-host test-matrix
 
 all: $(LIB_FILE)
+
+
+test-host:
+	chmod +x Tester/runners/run_host.sh
+	./Tester/runners/run_host.sh
+
+
+test-matrix:
+	command -v python3 >/dev/null || { echo "need python3 for matrix summary"; exit 1; }
+	chmod +x Tester/runners/run_matrix.sh
+	./Tester/runners/run_matrix.sh
+
+test: test-matrix
 
 static:
 	@$(MAKE) BUILD_SHARED=0 CC="$(CC)" AR="$(AR)" DEBUG="$(DEBUG)" LOGGING="$(LOGGING)" SIMD="$(SIMD)" ARCH="$(ARCH)" all

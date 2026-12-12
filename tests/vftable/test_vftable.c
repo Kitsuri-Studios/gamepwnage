@@ -1,4 +1,7 @@
+#include <stdint.h>
+
 #include "vftable.h"
+#include "proc.h"
 #include "tester/suite.h"
 
 static int real_vfn(void)
@@ -9,6 +12,11 @@ static int real_vfn(void)
 static int fake_vfn(void)
 {
 	return 8;
+}
+
+static int other_vfn(void)
+{
+	return 9;
 }
 
 static int test_guards(void)
@@ -36,6 +44,41 @@ static int test_slot_swap(void)
 	return 0;
 }
 
+static void *g_fake_vt[3];
+
+static int test_is_code(void)
+{
+	volatile int stacky = 0;
+
+	TEST_REQUIRE(is_code((uintptr_t)real_vfn, 0), "is_code fn");
+	TEST_REQUIRE(!is_code((uintptr_t)&stacky, 0), "is_code stack");
+	TEST_REQUIRE(!is_code(0, 0), "is_code null");
+	return 0;
+}
+
+static int test_vt_find(void)
+{
+	gpwn_vt out[4];
+	uintptr_t slots[8];
+	size_t nout = 0;
+	size_t nslots;
+	uintptr_t picked;
+
+	g_fake_vt[0] = (void *)real_vfn;
+	g_fake_vt[1] = (void *)fake_vfn;
+	g_fake_vt[2] = (void *)other_vfn;
+
+	TEST_REQUIRE(vt_find((uintptr_t)real_vfn, 0, out, 4, &nout) == 0
+		&& nout >= 1, "vt_find hit");
+	nslots = vt_slots((uintptr_t)real_vfn, 0, slots, 8);
+	TEST_REQUIRE(nslots >= 1, "vt_slots");
+	picked = vt_pick((uintptr_t)real_vfn, 0, 0, 0, GPWN_ISA_HOST);
+	TEST_REQUIRE(picked != 0, "vt_pick");
+	return 0;
+}
+
 TEST_MAIN("vftable",
 	TEST_CASE(test_guards),
-	TEST_CASE(test_slot_swap))
+	TEST_CASE(test_slot_swap),
+	TEST_CASE(test_is_code),
+	TEST_CASE(test_vt_find))

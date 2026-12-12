@@ -57,10 +57,10 @@ GPWNAPI plthook_handle *hook_plt(
     }
 
     if(libname && *libname != '\0') {
-        // The library name was given so resolve that library.
+        // a name was given, so the got we patch must be that library not the main exe
         struct dl_linkdata linkdata;
 #if defined(__GLIBC__)
-        // glibc: dlinfo(RTLD_DI_LINKMAP). bionic: no dlinfo, use phdr walk
+        // glibc has dlinfo. bionic does not, so the link map comes from the phdr walk.
         void *dlhandle = dlopen(libname, RTLD_NOLOAD | RTLD_LAZY);
         if(!dlhandle) {
             GPWN_LOG("hook_plt() failed : no such library"
@@ -83,7 +83,7 @@ GPWNAPI plthook_handle *hook_plt(
         baddr = linkdata.baseaddr;
         dyn = linkdata.dynaddr;
     } else {
-        // No library was given so fall back to the main executable.
+        // no library means the main executable got, which is the usual plt target
 #if defined __linux__ && defined __GLIBC__
         struct link_map *lmap = _r_debug.r_map;
         baddr = lmap->l_addr;
@@ -93,7 +93,7 @@ GPWNAPI plthook_handle *hook_plt(
 #endif
     }
 
-    // Pull the symbol and relocation tables out of the dynamic section.
+    // those tables only exist in the dynamic section, not as exported symbols
     for (; dyn->d_tag != DT_NULL; dyn++) {
         if (dyn->d_tag == DT_SYMTAB)
             symtab = (ElfW(Sym) *)dyn->d_un.d_ptr;
@@ -121,7 +121,7 @@ GPWNAPI plthook_handle *hook_plt(
     GPWN_LOG("jmprel\t: %p %s\n", jmprel, jmprel_is_rela ? "rela" : "rel");
     GPWN_LOG("jmprelsz\t: %zu\n", jmprel_size);
 
-    // Walk the PLT relocation table looking for the requested symbol.
+    // the got slot is unnamed. the reloc row is what ties it to the symbol.
     void **r_addr = 0;
     {
         size_t ent = jmprel_is_rela ? sizeof(ElfW(Rela)) : sizeof(ElfW(Rel));
@@ -168,12 +168,12 @@ GPWNAPI plthook_handle *hook_plt(
         return 0;
     }
     handle->addr = r_addr;
-    handle->original = gpwn_pac_strip(*r_addr);
+    handle->original = pac_strip(*r_addr);
 
     if(original)
         *original = handle->original;
     // Swap the GOT entry so calls go through the fake function.
-    void *fakeaddr = gpwn_pac_strip(fake);
+    void *fakeaddr = pac_strip(fake);
     if(!write_mem(r_addr, &fakeaddr, sizeof(void*))) {
         GPWN_LOG("hook_plt() failed : write_mem() failed\n");
         free(handle);
@@ -202,7 +202,7 @@ GPWN_BKND int dl_iterate_cb(struct dl_phdr_info *info, size_t size, void *data) 
     const char *name = info->dlpi_name;
     size_t want = strlen(cb_data->libname);
     size_t have = strlen(name);
-    // Match on the full path or just the trailing library name.
+    // callers pass either a full path or just libname.so
     int match = 0;
     if (have >= want && strcmp(name + have - want, cb_data->libname) == 0)
         match = 1;

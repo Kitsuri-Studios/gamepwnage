@@ -20,18 +20,30 @@ extern "C" {
 #endif
 
 typedef struct {
-    uintptr_t start; // first byte of the mapped range
-    uintptr_t end;   // first byte after the mapped range
-    int prot;        // PROT flags parsed from the maps line
+    uintptr_t start; /* start of map */
+    uintptr_t end;   /* end of map */
+    int prot;        /* PROT flags */
 } proc_map;
 
 GPWNAPI unsigned int get_proc_map_count(const char *module);
 GPWNAPI unsigned int get_proc_map(const char *module, proc_map *map_array, unsigned int max_map_count);
+/* cached maps for one module NULL = all */
+GPWNAPI int get_lib_maps(const char *module, proc_map **out, unsigned int *nout);
 GPWNAPI void *get_module_addr(char *_module, char *_permissions);
 GPWNAPI int get_prot(uintptr_t addr);
+GPWNAPI uintptr_t get_map_end(uintptr_t addr);
+GPWNAPI void proc_maps_invalidate(void);
+/* /proc/self/mem peek. 1 ok, 0 on fail / hole (no SIGBUS) */
+GPWNAPI int get_proc_mem(uintptr_t addr, void *dst, size_t n);
+/* rwx str -> PROT flags */
+GPWNAPI int GetPROTfromStr(char *permission_str);
+/* /proc/self/exe -> dir and/or basename. either buf may be null */
+GPWNAPI int GetExePath(char *directory, size_t dir_cap,
+    char *exename, size_t exe_cap);
+/* addr in r-x map. lib NULL = any */
+GPWNAPI int is_code(uintptr_t addr, const char *lib);
 GPWNAPI void *find_unmapped(void *target, size_t size);
 
-// Like find_unmapped but skips page bases that already failed to map.
 GPWNAPI void *find_unmapped_skip(void *target, size_t size,
     void **skip, int nskip);
 

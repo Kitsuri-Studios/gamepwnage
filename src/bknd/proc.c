@@ -13,9 +13,74 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <errno.h>
+#include <limits.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <libgen.h>
 #include <sys/mman.h>
 #include "proc.h"
+
+GPWNAPI int GetPROTfromStr(char *permission_str)
+{
+    if (!permission_str)
+        return 0;
+    int prot = 0;
+    for (size_t i = 0; permission_str[i]; i++) {
+        char c = permission_str[i];
+        if (c == 'r' || c == 'R')
+            prot |= PROT_READ;
+        if (c == 'w' || c == 'W')
+            prot |= PROT_WRITE;
+        if (c == 'x' || c == 'X')
+            prot |= PROT_EXEC;
+    }
+    return prot;
+}
+
+GPWNAPI int GetExePath(char *directory, size_t dir_cap,
+    char *exename, size_t exe_cap)
+{
+    if ((directory && dir_cap < 2) || (exename && exe_cap < 1))
+        return 0;
+    if (!directory && !exename)
+        return 0;
+
+    char path[PATH_MAX];
+    ssize_t len = readlink("/proc/self/exe", path, sizeof(path) - 1);
+    if (len < 0) {
+        GPWN_LOG("readlink() error: can't fetch exe path: %s\n", strerror(errno));
+        return 0;
+    }
+    if ((size_t)len >= sizeof(path) - 1) {
+        GPWN_LOG("readlink() error: exe path too long\n");
+        return 0;
+    }
+    path[len] = '\0';
+
+    char path_dir[PATH_MAX];
+    char path_base[PATH_MAX];
+    memcpy(path_dir, path, (size_t)len + 1);
+    memcpy(path_base, path, (size_t)len + 1);
+
+    if (directory) {
+        char *d = dirname(path_dir);
+        size_t n = strlen(d);
+        if (n + 2 > dir_cap)
+            return 0;
+        memcpy(directory, d, n);
+        directory[n] = '/';
+        directory[n + 1] = '\0';
+    }
+    if (exename) {
+        char *b = basename(path_base);
+        size_t n = strlen(b);
+        if (n + 1 > exe_cap)
+            return 0;
+        memcpy(exename, b, n + 1);
+    }
+    return 1;
+}
 
 GPWNAPI unsigned int get_proc_map_count(const char *module) {
     FILE* fd = fopen("/proc/self/maps", "r");
@@ -27,7 +92,7 @@ GPWNAPI unsigned int get_proc_map_count(const char *module) {
     char line[1024];
     unsigned int idx = 0;
     while (fgets(line, sizeof(line), fd) != NULL) {
-        // Count maps that mention the module name when one was given.
+        // count must match the later fill, so a name filter applies here too
         if (module) {
             if (!strstr(line, module))
                 continue;
@@ -54,24 +119,67 @@ GPWNAPI unsigned int get_proc_map(const char *module,
                 continue;
         }
 
-        // Parse start end and the rwx permission string from the maps line.
+        // maps is text. a short sscanf is the only layout we trust.
         unsigned long start = 0, end = 0;
         if (sscanf(line, "%lx-%lx %4s", &start, &end, prot_str) != 3)
             continue;
         map_array[idx].start = (uintptr_t)start;
         map_array[idx].end = (uintptr_t)end;
-        map_array[idx].prot = 0;
-        if (prot_str[0] == 'r')
-            map_array[idx].prot |= PROT_READ;
-        if (prot_str[1] == 'w')
-            map_array[idx].prot |= PROT_WRITE;
-        if (prot_str[2] == 'x')
-            map_array[idx].prot |= PROT_EXEC;
+        map_array[idx].prot = GetPROTfromStr(prot_str);
         idx++;
     }
     fclose(fd);
     return idx;
 }
+
+static char g_lib_name[256];
+static proc_map *g_lib_maps;
+static unsigned int g_lib_nmaps;
+static int g_lib_all;
+
+static void drop_lib_maps(void) {
+    free(g_lib_maps);
+    g_lib_maps = NULL;
+    g_lib_nmaps = 0;
+    g_lib_name[0] = 0;
+    g_lib_all = 0;
+}
+
+GPWNAPI int get_lib_maps(const char *module, proc_map **out, unsigned int *nout) {
+    if (!out || !nout)
+        return 0;
+    int want_all = !module;
+    if (g_lib_maps && want_all == g_lib_all
+        && (want_all || (g_lib_name[0]
+            && strncmp(g_lib_name, module, sizeof(g_lib_name) - 1) == 0))) {
+        *out = g_lib_maps;
+        *nout = g_lib_nmaps;
+        return 1;
+    }
+    drop_lib_maps();
+    unsigned int n = get_proc_map_count(module);
+    if (!n)
+        return 0;
+    proc_map *maps = calloc(n, sizeof(proc_map));
+    if (!maps)
+        return 0;
+    n = get_proc_map(module, maps, n);
+    if (!n) {
+        free(maps);
+        return 0;
+    }
+    if (module) {
+        strncpy(g_lib_name, module, sizeof(g_lib_name) - 1);
+        g_lib_name[sizeof(g_lib_name) - 1] = 0;
+    }
+    g_lib_all = want_all;
+    g_lib_maps = maps;
+    g_lib_nmaps = n;
+    *out = maps;
+    *nout = n;
+    return 1;
+}
+
 GPWNAPI void *get_module_addr(
     char *_module, char *_permissions)
 {
@@ -83,20 +191,12 @@ GPWNAPI void *get_module_addr(
         return 0;
     map_count = get_proc_map(_module, maps, map_count);
     uintptr_t addr = 0;
-    // Pick the first map when no permission filter was given.
+    // no perm filter means the load base, which is the first map for that name
     if(!_permissions || strlen(_permissions) < 3) {
         addr = maps[0].start;
     } else {
-        int prot = 0;
-        if(_permissions[0] == 'r')
-            prot |= PROT_READ;
-        if(_permissions[1] == 'w')
-            prot |= PROT_WRITE;
-        if(_permissions[2] == 'x')
-            prot |= PROT_EXEC;
-        // Find the first map that has at least the requested permissions.
+        int prot = GetPROTfromStr(_permissions);
         for(unsigned int i = 0; i < map_count; i++) {
-
             if((maps[i].prot & prot) == prot) {
                 addr = maps[i].start;
                 break;
@@ -106,30 +206,93 @@ GPWNAPI void *get_module_addr(
     free(maps);
     return (void*) addr;
 }
+// rereading maps on every query is the slow path. this cache is read only.
+#define GPWN_PROCMAP_CAP 2048
+static proc_map g_pm[GPWN_PROCMAP_CAP];
+static unsigned int g_pm_n;
+static int g_pm_loaded;
+
+static void load_proc_maps(void)
+{
+    unsigned int n = get_proc_map_count(0);
+    if (n > GPWN_PROCMAP_CAP)
+        n = GPWN_PROCMAP_CAP;
+    if (n)
+        n = get_proc_map(0, g_pm, n);
+    g_pm_n = n;
+    g_pm_loaded = 1;
+}
+
+static const proc_map *find_map(uintptr_t addr, int refresh)
+{
+    if (!g_pm_loaded || refresh)
+        load_proc_maps();
+    for (unsigned int i = 0; i < g_pm_n; i++) {
+        if (addr >= g_pm[i].start && addr < g_pm[i].end)
+            return &g_pm[i];
+    }
+    return 0;
+}
+
 GPWNAPI int get_prot(uintptr_t addr)
 {
-    unsigned int map_count = get_proc_map_count(0);
-    if(!map_count)
-        return -1;
-    proc_map *maps = calloc(map_count, sizeof(proc_map));
-    if(!maps)
-        return -1;
-    map_count = get_proc_map(0, maps, map_count);
-    // Return the protection of the map that contains this address.
-    int prot = -1;
-    for(unsigned int i = 0; i < map_count; i++) {
-        if(addr >= maps[i].start
-        && addr < maps[i].end) {
-            prot = maps[i].prot;
-            break;
-        }
-    }
-    free(maps);
-    return prot;
+    // a fresh dlopen can miss the cache once. refresh only on that miss.
+    const proc_map *m = find_map(addr, 0);
+    if (!m)
+        m = find_map(addr, 1);
+    return m ? m->prot : -1;
 }
-static uintptr_t gpwn_mmap_min_addr(void)
+GPWNAPI uintptr_t get_map_end(uintptr_t addr)
 {
-    // Cache the lowest address the kernel will let us map.
+    // callers clamp scans to the map end so they do not walk into the next vma
+    const proc_map *m = find_map(addr, 0);
+    if (!m)
+        m = find_map(addr, 1);
+    return m ? m->end : 0;
+}
+
+/* dlopen moves mappings. a cached /proc/self/maps points at the old layout. */
+GPWNAPI void proc_maps_invalidate(void)
+{
+    g_pm_loaded = 0;
+    drop_lib_maps();
+}
+
+GPWNAPI int get_proc_mem(uintptr_t addr, void *dst, size_t n)
+{
+    static int fd = -2;
+    ssize_t got;
+
+    if (!dst || !n)
+        return 0;
+    if (fd == -2)
+        fd = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    got = pread(fd, dst, n, (off_t)addr);
+    return got == (ssize_t)n;
+}
+
+GPWNAPI int is_code(uintptr_t addr, const char *lib)
+{
+    if (!addr)
+        return 0;
+    if (!lib) {
+        int p = get_prot(addr);
+        return p >= 0 && (p & PROT_EXEC) != 0;
+    }
+    proc_map *maps = 0;
+    unsigned int n = 0;
+    if (!get_lib_maps(lib, &maps, &n))
+        return 0;
+    for (unsigned int i = 0; i < n; i++) {
+        if (addr >= maps[i].start && addr < maps[i].end)
+            return (maps[i].prot & PROT_EXEC) != 0;
+    }
+    return 0;
+}
+static uintptr_t mmap_min_addr(void){
+    // mmap_min_addr does not change during the process. read it once.
     static uintptr_t cached;
     static int inited;
     if (inited)
@@ -146,7 +309,7 @@ static uintptr_t gpwn_mmap_min_addr(void)
     return cached;
 }
 
-static int gpwn_slot_ok(uintptr_t slot, size_t size, uintptr_t min_addr)
+static int slot_fits(uintptr_t slot, size_t size, uintptr_t min_addr)
 {
     if (slot < min_addr)
         return 0;
@@ -155,12 +318,12 @@ static int gpwn_slot_ok(uintptr_t slot, size_t size, uintptr_t min_addr)
     return 1;
 }
 
-static uintptr_t gpwn_abs_dist(uintptr_t a, uintptr_t b)
+static uintptr_t abs_dist(uintptr_t a, uintptr_t b)
 {
     return (a >= b) ? (a - b) : (b - a);
 }
 
-static int gpwn_skip_hit(uintptr_t slot, size_t page_size,
+static int skip_hit(uintptr_t slot, size_t page_size,
     const uintptr_t *skip, int nskip)
 {
     uintptr_t pg = slot & ~(page_size - 1);
@@ -171,15 +334,15 @@ static int gpwn_skip_hit(uintptr_t slot, size_t page_size,
     return 0;
 }
 
-static void gpwn_consider_slot(uintptr_t slot, size_t size, uintptr_t min_addr,
+static void consider_slot(uintptr_t slot, size_t size, uintptr_t min_addr,
     uintptr_t target, uintptr_t *best, uintptr_t *best_dist,
     size_t page_size, const uintptr_t *skip, int nskip)
 {
-    if (!gpwn_slot_ok(slot, size, min_addr))
+    if (!slot_fits(slot, size, min_addr))
         return;
-    if (nskip > 0 && gpwn_skip_hit(slot, page_size, skip, nskip))
+    if (nskip > 0 && skip_hit(slot, page_size, skip, nskip))
         return;
-    uintptr_t d = gpwn_abs_dist(slot, target);
+    uintptr_t d = abs_dist(slot, target);
     if (!*best || d < *best_dist) {
         *best = slot;
         *best_dist = d;
@@ -187,11 +350,11 @@ static void gpwn_consider_slot(uintptr_t slot, size_t size, uintptr_t min_addr,
 }
 
 
-static void gpwn_consider_gap(uintptr_t gap_lo, uintptr_t gap_hi_end, size_t size,
+static void consider_gap(uintptr_t gap_lo, uintptr_t gap_hi_end, size_t size,
     uintptr_t min_addr, uintptr_t target, uintptr_t *best, uintptr_t *best_dist,
     size_t page_size, const uintptr_t *skip, int nskip)
 {
-    // Place size bytes inside this free gap as close to the target as we can.
+    // hooks want a nearby page. pick the free byte in this hole closest to the target.
     if (gap_hi_end < gap_lo || gap_hi_end - gap_lo < size)
         return;
     uintptr_t gap_hi = gap_hi_end - size;
@@ -202,7 +365,7 @@ static void gpwn_consider_gap(uintptr_t gap_lo, uintptr_t gap_hi_end, size_t siz
         slot = gap_hi;
     else
         slot = target;
-    gpwn_consider_slot(slot, size, min_addr, target, best, best_dist,
+    consider_slot(slot, size, min_addr, target, best, best_dist,
         page_size, skip, nskip);
 }
 
@@ -219,7 +382,7 @@ GPWNAPI void *find_unmapped_skip(void *target, size_t size,
         return 0;
     }
     uintptr_t t = (uintptr_t)target;
-    uintptr_t min_addr = gpwn_mmap_min_addr();
+    uintptr_t min_addr = mmap_min_addr();
     uintptr_t best = 0;
     uintptr_t best_dist = 0;
     size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
@@ -231,24 +394,24 @@ GPWNAPI void *find_unmapped_skip(void *target, size_t size,
             sk[i] = (uintptr_t)skip[i] & ~(page_size - 1);
     }
 
-    // Check the gap below the first mapped region.
+    // the hole under the first vma is still a legal place to map
     if (maps[0].start >= size)
-        gpwn_consider_gap(min_addr, maps[0].start, size, min_addr, t,
+        consider_gap(min_addr, maps[0].start, size, min_addr, t,
             &best, &best_dist, page_size, sk, nsk);
 
-    // Check the gaps between consecutive mapped regions.
+    // free space only exists between maps. overlapping vmas have no hole.
     for (unsigned int i = 0; i + 1 < rd_map_count; i++) {
         if (maps[i + 1].start > maps[i].end)
-            gpwn_consider_gap(maps[i].end, maps[i + 1].start, size, min_addr, t,
+            consider_gap(maps[i].end, maps[i + 1].start, size, min_addr, t,
                 &best, &best_dist, page_size, sk, nsk);
     }
 
-    // Soft cap after the last map so we stay near without searching forever.
+    // stop 256mb past the last map. further holes are useless for a near hook.
     {
         uintptr_t last_end = maps[rd_map_count - 1].end;
         uintptr_t soft = last_end + (256ull << 20);
         if (soft > last_end)
-            gpwn_consider_gap(last_end, soft, size, min_addr, t,
+            consider_gap(last_end, soft, size, min_addr, t,
                 &best, &best_dist, page_size, sk, nsk);
     }
 

@@ -16,9 +16,7 @@ jobs:
           sudo apt-get install -y cmake ninja-build gcc g++
 
       - name: host tests
-        run: |
-          chmod +x Tester/runners/run_host.sh Tester/runners/run_matrix.sh
-          ./Tester/runners/run_host.sh
+        run: make test-host
 
   matrix:
     runs-on: ubuntu-24.04
@@ -29,13 +27,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            cmake ninja-build gcc g++ \
+            cmake ninja-build gcc g++ python3 \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
             gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
             gcc-i686-linux-gnu g++-i686-linux-gnu \
             qemu-user-static
 
       - name: matrix tests
-        run: |
-          chmod +x Tester/runners/run_host.sh Tester/runners/run_matrix.sh
-          ./Tester/runners/run_matrix.sh
+        run: make test-matrix

@@ -49,6 +49,7 @@ run_one memscan "$ROOT/tests/memscan/test_memscan.c"
 run_one mem "$ROOT/tests/mem/test_mem.c"
 run_one proc "$ROOT/tests/proc/test_proc.c"
 run_one signal "$ROOT/tests/signal/test_signal.c"
+run_one signal_extra "$ROOT/tests/signal/test_signal_extra.c"
 run_one crash_extra "$ROOT/tests/crash/test_crash_extra.c"
 
 if [ "$fail" -ne 0 ]; then

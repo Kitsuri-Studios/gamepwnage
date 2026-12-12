@@ -72,10 +72,19 @@ static void probe_illegal(void)
 {
 	__asm__ __volatile__("ud2");
 }
-#elif defined(__aarch64__) || defined(__arm__)
+#elif defined(__aarch64__)
 static void probe_illegal(void)
 {
 	__asm__ __volatile__(".inst 0x00000000");
+}
+#elif defined(__arm__)
+static void probe_illegal(void)
+{
+#ifdef __thumb__
+	__asm__ __volatile__(".inst 0xde00");
+#else
+	__asm__ __volatile__(".inst 0xe7f000f0");
+#endif
 }
 #endif
 

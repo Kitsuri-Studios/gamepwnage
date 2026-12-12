@@ -330,7 +330,16 @@ static bool reloc_thumb32(relo_buf *b, uintptr_t pc, uint16_t hw1, uint16_t hw2,
         return emit_thumb_abs_bl(b, dst, is_blx);
     }
 
-    // B / B<cond>.W wide branch
+    if ((hw1 & 0xf800) == 0xf000 && (hw2 & 0xd000) == 0x8000 && ((hw1 >> 6) & 0xf) < 14) {
+        unsigned cond = (hw1 >> 6) & 0xf;
+        int32_t imm = sign_extend(
+            ((hw1 & 0x400) << 10) | ((hw2 & 0x800) << 8) | ((hw2 & 0x2000) << 5) |
+            ((hw1 & 0x3f) << 12) | ((hw2 & 0x7ff) << 1), 21);
+        if (!rb_u16(b, (uint16_t)(0xd000 | ((cond ^ 1u) << 8) | ((b->len & 2) ? 3 : 4))))
+            return false;
+        return emit_thumb_abs_b(b, (pc + (uintptr_t)imm) | 1u);
+    }
+
     if ((hw1 & 0xf800) == 0xf000 && (hw2 & 0xd000) == 0x9000) {
         unsigned s = (hw1 >> 10) & 1;
         unsigned j1 = (hw2 >> 13) & 1;
@@ -341,17 +350,6 @@ static bool reloc_thumb32(relo_buf *b, uintptr_t pc, uint16_t hw1, uint16_t hw2,
             (s << 24) | (((~j1) ^ s) << 23) | (((~j2) ^ s) << 22) |
             (imm10 << 12) | (imm11 << 1), 25);
         uintptr_t dst = (pc + (uintptr_t)imm32) | 1u;
-
-        if ((hw2 & 0x1000) == 0) {
-
-            unsigned cond = (hw1 >> 6) & 0xf;
-            if (!rb_u16(b, (uint16_t)(0xd000 | (cond << 8) | 2)))
-                return false;
-            if (!rb_u16(b, 0xbf00))
-                return false;
-            if (!rb_u16(b, 0xe003))
-                return false;
-        }
         return emit_thumb_abs_b(b, dst);
     }
 

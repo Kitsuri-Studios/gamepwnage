@@ -1,0 +1,343 @@
+.\" Copyright (c) 2020-2024 bitware and onwards Kitsuri Studios.
+.\" SPDX-License-Identifier: BSD-3-Clause
+.TH gpwn_derive 3 2026-12-12 gamepwnage "Gamepwnage Manual"
+.SH NAME
+gpwn_derive, derive_run, slot_find, slot_get \- recover addresses from
+named slots and ordered rules
+.SH SYNOPSIS
+.nf
+.B #include <gamepwnage/derive.h>
+.PP
+.BI "int derive_run(const gpwn_derive_ctx *" ctx ,
+.BI "               gpwn_slot *" slots ", size_t " nslots ,
+.BI "               const gpwn_derive_rule *" rules ", size_t " nrules ,
+.BI "               gpwn_derive_report *" rep );
+.PP
+.BI "gpwn_slot *slot_find(gpwn_slot *" slots ", size_t " n ,
+.BI "                     const char *" name );
+.PP
+.BI "uintptr_t slot_get(const gpwn_slot *" slots ", size_t " n ,
+.BI "                   const char *" name );
+.fi
+.SH DESCRIPTION
+.B derive
+fills named address slots by running a short chain of rules against a
+loaded module or a hand-seeded site.
+Games and shared objects rarely export the symbols a hook needs, and
+rebuilds move those sites between compiler and optimization choices.
+The point of derive is to express recovery as a small, ordered script
+so one rule set can survive those layout shifts without baking absolute
+addresses into the caller.
+.PP
+A run walks
+.I rules
+in order.
+Each rule may read slots, write slots, or both.
+After the last rule,
+.BR derive_run ()
+fails if any slot marked
+.B GPWN_SLOT_REQ
+is still empty.
+That final check exists so a soft miss mid-chain cannot silently leave a
+required output unset.
+.SS Context
+.TP
+.B lib
+Module path or name used for string and xref lookups.
+Pass the full path when several maps can share a basename, so the scan
+pins one object.
+.TP
+.B isa
+Instruction set used for decode and walk helpers.
+.B GPWN_ISA_HOST
+selects the running process ISA.
+Offline blobs should set the ISA that matches the bytes, not the host.
+.TP
+.B base
+Optional load base for
+.BR GPWN_DRV_SET .
+When zero and
+.B lib
+is set, the library load address is resolved from maps.
+.TP
+.B fn_span
+Default forward scan budget for rules that walk code.
+Prefer values that match the real function body.
+Optimized code often lacks a following prologue, so sizing only to the
+next prologue can overshoot into unrelated bytes.
+Helpers that cap on return or terminator behave better there.
+.TP
+.B max_back
+Default backward look for prologue or ADR recovery when a rule does not
+set its own
+.BR max_back .
+.SS Slots
+A
+.B gpwn_slot
+holds a name, an address, and flags.
+Names are the only wiring between rules.
+Hand-filled slots seed the chain.
+Derived slots carry the results.
+.PP
+Slot flags describe ownership and outcome.
+They are not rule controls.
+.TP
+.B GPWN_SLOT_HAND
+The address was supplied by the caller.
+Use this when a site is already known and later rules should walk from
+it rather than rediscover it.
+.TP
+.B GPWN_SLOT_DERIVED
+The address was written by a successful rule.
+Useful for debugging which values came from the chain.
+.TP
+.B GPWN_SLOT_HIT
+The slot currently holds a usable address.
+.TP
+.B GPWN_SLOT_MISS
+A required slot stayed empty after the run, or a required rule failed
+to fill it.
+.TP
+.B GPWN_SLOT_MULTI
+More than one candidate matched where uniqueness was required.
+The ambiguity is treated as failure so a rebuild that duplicates a
+needle cannot pick an arbitrary hit.
+.TP
+.B GPWN_SLOT_REQ
+The slot must be non-zero when
+.BR derive_run ()
+returns success.
+Mark outputs that the caller will use immediately.
+Leave optional probes unmarked so a soft miss does not abort the whole
+chain.
+.SS Rule flags
+Rule flags change how a single op treats misses and matches.
+They apply to the rule that carries them, not to every later rule.
+.TP
+.B GPWN_DRV_F_REQ
+A miss fails the run.
+Without this flag, an empty input or empty result is skipped and the
+chain continues.
+Required rules are for anchors the rest of the script depends on.
+Optional rules are for probes that may vanish under inlining or a
+different ABI.
+.TP
+.B GPWN_DRV_F_UNIQUE
+More than one match is an error.
+Use this when the needle is meant to identify one site.
+Without it, rules that accept an index take
+.B nth
+among the matches instead of rejecting multiples.
+.TP
+.B GPWN_DRV_F_FN
+After finding a code site, walk backward to a function prologue and
+store that entry instead of the site itself.
+String xrefs often land mid-function.
+Hooks and call walks usually want the entry.
+Do not set this when the mid-function site is the value you need, or
+when optimized rooms have no prologue and a backward walk would land on
+an earlier function.
+.TP
+.B GPWN_DRV_F_PROL
+Require a recognized prologue when matching a callee by shape.
+Use this to reject thunks and naked stubs that would otherwise pass a
+byte or size filter.
+.TP
+.B GPWN_DRV_F_ENTRY
+Require a pattern match at the function entry rather than at an
+arbitrary offset inside the body.
+Useful when the same bytes can appear later as noise.
+.SS Operations
+Each op names the recovery step.
+Fields that an op does not use should stay zero or null.
+.TP
+.B GPWN_DRV_SET
+Write
+.IR base + rva
+into
+.BR out .
+Prefer an RVA when the module may reload at a new base so the same
+rule set keeps working across process starts.
+.TP
+.B GPWN_DRV_COPY
+Copy
+.B in
+into
+.BR out .
+Later rules often need the same address under another name without
+recomputing it.
+.TP
+.B GPWN_DRV_STR_XREF
+Find
+.B str
+in
+.BR lib ,
+then take the
+.BR nth
+xref of the selected kinds.
+With
+.BR GPWN_DRV_F_FN ,
+store the owning function entry.
+A string can have several xrefs.
+.B nth
+and uniqueness control which one is trusted.
+.TP
+.B GPWN_DRV_FN_START
+From a site in
+.BR in ,
+walk backward within
+.B max_back
+to a prologue and store it in
+.BR out .
+A call site or string load is not the function.
+.TP
+.B GPWN_DRV_BL_NTH
+Take the
+.BR nth
+direct call from the function at
+.BR in .
+When symbols are gone, call order is often the stable identity across
+rebuilds if the source call sequence is preserved.
+.TP
+.B GPWN_DRV_NEXT_FN
+Find the next prologue after
+.BR in .
+Neighboring functions are found by shape, not by a fixed size, because
+padding and inlining change the gap.
+.TP
+.B GPWN_DRV_NEXT_TERM
+Find the first return or unconditional exit after
+.B in
+that is not also a branch target inside the same function.
+A mid-function return that something jumps over is not the end of the
+body.
+.TP
+.B GPWN_DRV_NANO
+Treat
+.B in
+as a short stub and store its single jump or call target.
+Compilers emit tiny thunks.
+The real leaf is often the target, not the stub address.
+.TP
+.B GPWN_DRV_FIND_U32
+Scan forward from
+.B in
+for a 32-bit value matching
+.B u32
+under
+.BR mask .
+Immediate encodings vary.
+A mask lets the stable bits identify the site.
+.TP
+.B GPWN_DRV_FIND_BYTES
+Scan for an exact byte pattern in the function body when instruction
+encoding is not stable enough for a decode-based search.
+.TP
+.B GPWN_DRV_FIND_MASK
+Like
+.B FIND_BYTES
+with
+.B bmask
+wildcards for bytes that change between builds.
+.TP
+.B GPWN_DRV_BYTE_PAT
+Parse a signature string in
+.B str
+and scan the module with the memscan helpers.
+Use this when the caller has an IDA-style pattern rather than a raw
+buffer.
+.TP
+.B GPWN_DRV_CALL_CLUSTER
+Collect unique callees from
+.BR in .
+Duplicate calls to the same target count once so a cluster size stays
+meaningful when the compiler repeats a call.
+.B outs
+and
+.B nouts
+fill several slots, or
+.B nth
+picks one.
+.TP
+.B GPWN_DRV_DATA_REF
+Take the
+.BR nth
+PC-relative data reference from
+.BR in .
+This recovers loads of rodata, not calls.
+Architectures that address data through a base register rather than
+PC-relative loads may not see those sites here.
+.TP
+.B GPWN_DRV_ADR_BACK_N
+Walk backward from
+.B in
+for ADR-style PC-relative materializations and collect targets.
+On AArch64 and similar ISAs, the literal or ADR often sits before the
+use site.
+.TP
+.B GPWN_DRV_BL_WHERE
+Among callees of
+.BR in ,
+keep those that match the predicate fields on the rule and take
+.BR nth .
+Use this when call order is unstable but callee shape, size, or a
+required data reference is stable.
+.TP
+.B GPWN_DRV_STR_WITH
+Find a function that references both
+.B str
+and
+.BR str2 .
+One string is often not unique.
+Requiring two needles in the same function tightens the match.
+.TP
+.B GPWN_DRV_VT_PICK
+From a method pointer or vtable seed in
+.BR in ,
+select a related virtual slot by index or predicate.
+Slot order can change across ABIs, so treating the seed as identity and
+picking a sibling is safer than hardcoding a fixed offset alone.
+.TP
+.B GPWN_DRV_BL_CALLER
+Start from a known callee in
+.B in
+and recover a caller that also satisfies the optional constraints on
+the rule.
+Use this when the callee is easier to plant or recognize than the
+caller name.
+.SS Report
+.B gpwn_derive_report
+records whether the run succeeded, how many slots were filled or
+missed, whether uniqueness failed, which rule index failed, and a short
+message.
+Pass a report when debugging a chain.
+It may be null when only the return code matters.
+.SH RETURN VALUE
+.BR derive_run ()
+returns 0 on success and non-zero on failure.
+.BR slot_find ()
+returns a pointer to the named slot or null.
+.BR slot_get ()
+returns the address or 0 when the name is missing.
+.SH NOTES
+C++ helpers
+.BR GPWN_RULE ,
+.BR GPWN_SLOT ,
+and the
+.B gpwn
+namespace wrappers are available when the header is included from C++.
+Designated initializers need a C++ dialect that allows them for this
+aggregate.
+.PP
+Scan lengths that use function size alone can walk past the real body
+when the next prologue is missing.
+Prefer span helpers that stop at return or terminator for call and
+pattern walks under optimization.
+.SH SEE ALSO
+.BR gpwn_fnwalk (3),
+.BR gpwn_xref (3),
+.BR gpwn_memscan (3)
+.SH COLOPHON
+This page is part of gamepwnage.
+Further pages for related modules may live under
+.IR man/ .

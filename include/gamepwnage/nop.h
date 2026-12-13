@@ -1,21 +1,15 @@
 /*
  gamepwnage -- Cross Platform Game Hacking API(s)
- Copyright (c) 2024-2025 bitware. All rights reserved.
+ Copyright (c) 2020-2024 bitware and onwards Kitsuri Studios. All rights reserved.
 
  "gamepwnage" is released under the New BSD license (see LICENSE.txt).
  Go to the project home page for more info:
- https://github.com/bitwaree/gamepwnage
+ https://github.com/Kitsuri-Studios/gamepwnage
 */
 
 #pragma once
 
-#ifdef GPWN_USING_BUILD_CONFIG
-#include "config.h"
-#else
-#ifndef GPWNAPI
-#define GPWNAPI
-#endif
-#endif
+#include "platform.h"
 
 #include <stddef.h>
 #include <stdbool.h>
@@ -25,6 +19,7 @@
 extern "C" {
 #endif
 
+// Fill a code range with architecture nops.
 GPWNAPI bool patch_nop(void *Address, size_t len);
 
 #ifdef __cplusplus

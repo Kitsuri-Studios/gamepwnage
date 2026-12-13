@@ -1,34 +1,36 @@
 /*
  gamepwnage -- Cross Platform Game Hacking API(s)
- Copyright (c) 2024 bitware. All rights reserved.
+ Copyright (c) 2020-2024 bitware and onwards Kitsuri Studios. All rights reserved.
 
  "gamepwnage" is released under the New BSD license (see LICENSE.txt).
  Go to the project home page for more info:
- https://github.com/bitwaree/gamepwnage
+ https://github.com/Kitsuri-Studios/gamepwnage
 */
 
 #pragma once
-#include "config.h"
-// #include <stdint.h>
-// #include <stdbool.h>
 
+#include "platform.h"
 
-#ifndef CONFIG_H_
-//config.h not included
-//default configs
+#include <stddef.h>
 
-//TODO: add default configs
+#ifdef __cplusplus
+extern "C" {
 #endif
 
-// typedef bool BOOL;
-// #define TRUE true;
-// #define FALSE false;
-// typedef uint8_t BYTE;
+/* stable 11-bit lsd. u64 key sits at key_off. 1 ok, 0 on bad args or oom. */
+GPWNAPI int radix_u64(void *base, size_t n, size_t stride, size_t key_off);
 
+#define GPWN_PARALLEL_MAX 32u
 
-#ifdef NO_EXPORT_SYM
-    #define VISIBILITY_FLAG "hidden"
-#else
-    #define VISIBILITY_FLAG "default"
+typedef void (*gpwn_span_fn)(void *arg, size_t begin, size_t end);
+
+/* online cpu count, at least 1 */
+GPWNAPI unsigned cpu_count(void);
+
+/* split [0, n) across nthreads. 0 means cpu count. spans run once, then join. */
+GPWNAPI int parallel_span(size_t n, unsigned nthreads,
+    gpwn_span_fn fn, void *arg);
+
+#ifdef __cplusplus
+}
 #endif
-

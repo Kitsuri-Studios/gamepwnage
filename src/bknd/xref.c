@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -43,13 +44,39 @@ static size_t g_rx_n;
 static size_t g_rx_cap;
 static int g_rx_ready;
 
-static void xref_drop(void) {
+static pthread_mutex_t g_rx_lock = PTHREAD_MUTEX_INITIALIZER;
+
+#define GPWN_LIVE_CACHE_MAX 256u
+
+static gpwn_xref g_live_rows[GPWN_LIVE_CACHE_MAX];
+static size_t g_live_n;
+static int g_live_ready;
+static char g_live_lib[256];
+static uintptr_t g_live_target;
+static unsigned g_live_kinds;
+
+static void xref_drop_locked(void) {
     free(g_rx);
     g_rx = NULL;
     g_rx_n = 0;
     g_rx_cap = 0;
     g_rx_ready = 0;
     g_rx_lib[0] = 0;
+}
+
+static void xref_live_drop_locked(void) {
+    g_live_ready = 0;
+    g_live_n = 0;
+    g_live_lib[0] = 0;
+    g_live_target = 0;
+    g_live_kinds = 0;
+}
+
+GPWNAPI void xref_invalidate(void) {
+    pthread_mutex_lock(&g_rx_lock);
+    xref_drop_locked();
+    xref_live_drop_locked();
+    pthread_mutex_unlock(&g_rx_lock);
 }
 
 typedef struct gpwn_rx_blk {
@@ -477,11 +504,11 @@ static int xref_index_a64(const uint32_t *code, size_t ninsn, uintptr_t code_va)
     return ok;
 }
 
-static int xref_build(const char *libname) {
+static int xref_build_locked(const char *libname) {
     if (g_rx_ready && g_rx_lib[0]
         && strncmp(g_rx_lib, libname, sizeof(g_rx_lib) - 1) == 0)
         return 1;
-    xref_drop();
+    xref_drop_locked();
     if (isa_host() != GPWN_ISA_AARCH64)
         return 0;
     proc_map *maps = NULL;
@@ -496,7 +523,7 @@ static int xref_build(const char *libname) {
             continue;
         if (!xref_index_a64((const uint32_t *)(uintptr_t)maps[i].start,
                 len / 4, maps[i].start)) {
-            xref_drop();
+            xref_drop_locked();
             return 0;
         }
     }
@@ -508,7 +535,7 @@ static int xref_build(const char *libname) {
     return 1;
 }
 
-static size_t xref_query(uintptr_t target, unsigned kinds,
+static size_t xref_query_locked(uintptr_t target, unsigned kinds,
     gpwn_xref *out, size_t max) {
     if (!g_rx_ready || !g_rx_n || !out || !max)
         return 0;
@@ -572,6 +599,12 @@ static void *find_str_maps(const char *libname, const char *str,
                 continue;
             size_t len = maps[i].end - maps[i].start;
             if (len < nlen)
+                continue;
+#if defined(__SANITIZE_ADDRESS__)
+            if (len > (1u << 20))
+                continue;
+#endif
+            if (GPWN_ASAN_POISONED((void *)maps[i].start, len))
                 continue;
             void *hit = bytes_find((void *)maps[i].start, len,
                 str, nlen, after);
@@ -909,20 +942,8 @@ GPWNAPI size_t xref_buf(const void *code, size_t code_len, uintptr_t code_va,
     }
 }
 
-GPWNAPI int xref_cache(const char *libname) {
-    if (!libname)
-        return 0;
-    return xref_build(libname);
-}
-
-GPWNAPI size_t xref_n(const char *libname, void *target, unsigned kinds,
-    gpwn_xref *out, size_t max) {
-    if (!target || !kinds || !out || !max || !libname)
-        return 0;
-
-    if ((kinds & ~GPWN_RX_KINDS) == 0 && xref_build(libname))
-        return xref_query((uintptr_t)target, kinds, out, max);
-
+static size_t xref_live_scan(const char *libname, uintptr_t target,
+    unsigned kinds, gpwn_xref *out, size_t max) {
     gpwn_isa isa = isa_host();
     proc_map *maps = NULL;
     unsigned int map_count = 0;
@@ -934,9 +955,67 @@ GPWNAPI size_t xref_n(const char *libname, void *target, unsigned kinds,
             continue;
         size_t len = maps[i].end - maps[i].start;
         total += xref_buf((void *)maps[i].start, len, maps[i].start,
-            (uintptr_t)target, kinds, isa, out + total, max - total);
+            target, kinds, isa, out + total, max - total);
     }
     return total;
+}
+
+static int xref_live_hit(const char *libname, uintptr_t target,
+    unsigned kinds) {
+    size_t len = strlen(libname);
+    if (!g_live_ready || len >= sizeof(g_live_lib))
+        return 0;
+    return g_live_target == target && g_live_kinds == kinds
+        && memcmp(g_live_lib, libname, len + 1) == 0;
+}
+
+GPWNAPI int xref_cache(const char *libname) {
+    if (!libname)
+        return 0;
+    pthread_mutex_lock(&g_rx_lock);
+    int ok = xref_build_locked(libname);
+    pthread_mutex_unlock(&g_rx_lock);
+    return ok;
+}
+
+GPWNAPI size_t xref_n(const char *libname, void *target, unsigned kinds,
+    gpwn_xref *out, size_t max) {
+    if (!target || !kinds || !out || !max || !libname)
+        return 0;
+
+    pthread_mutex_lock(&g_rx_lock);
+    if ((kinds & ~GPWN_RX_KINDS) == 0 && xref_build_locked(libname)) {
+        size_t n = xref_query_locked((uintptr_t)target, kinds, out, max);
+        pthread_mutex_unlock(&g_rx_lock);
+        return n;
+    }
+    if (max <= GPWN_LIVE_CACHE_MAX) {
+        size_t n;
+        if (xref_live_hit(libname, (uintptr_t)target, kinds)) {
+            n = g_live_n < max ? g_live_n : max;
+            memcpy(out, g_live_rows, n * sizeof(gpwn_xref));
+            pthread_mutex_unlock(&g_rx_lock);
+            return n;
+        }
+        size_t got = xref_live_scan(libname, (uintptr_t)target, kinds,
+            g_live_rows, GPWN_LIVE_CACHE_MAX);
+        size_t len = strlen(libname);
+        if (len < sizeof(g_live_lib)) {
+            memcpy(g_live_lib, libname, len + 1);
+            g_live_n = got;
+            g_live_target = (uintptr_t)target;
+            g_live_kinds = kinds;
+            g_live_ready = 1;
+        } else {
+            xref_live_drop_locked();
+        }
+        n = got < max ? got : max;
+        memcpy(out, g_live_rows, n * sizeof(gpwn_xref));
+        pthread_mutex_unlock(&g_rx_lock);
+        return n;
+    }
+    pthread_mutex_unlock(&g_rx_lock);
+    return xref_live_scan(libname, (uintptr_t)target, kinds, out, max);
 }
 
 GPWNAPI void *xref_first(const char *libname, void *target, unsigned kinds) {

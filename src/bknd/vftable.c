@@ -14,6 +14,7 @@
 #include "platform.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -30,6 +31,7 @@ typedef struct {
     uintptr_t start;
     size_t size;
     int writable;
+    int exec;
 } gpwn_seg;
 
 typedef struct {
@@ -73,54 +75,200 @@ static int vft_iterate_cb(struct dl_phdr_info *info, size_t size, void *arg) {
         seg->start = (uintptr_t)(info->dlpi_addr + ph->p_vaddr);
         seg->size = (size_t)ph->p_memsz;
         seg->writable = ((ph->p_flags & PF_W) != 0);
+        seg->exec = ((ph->p_flags & PF_X) != 0);
     }
 
     return 1;
 }
 
-static uintptr_t find_zts(gpwn_libscan_ctx *ctx, const char *classname) {
-    size_t len = strlen(classname) + 1;
+static int vt_seg_has(const gpwn_libscan_ctx *ctx, uintptr_t addr, size_t len)
+{
+    if (!len)
+        return 0;
+    uintptr_t end = addr + len;
+    if (end < addr)
+        return 0;
     for (size_t i = 0; i < ctx->seg_count; i++) {
-        gpwn_seg *seg = &ctx->segs[i];
-        if (seg->writable)
-            continue;
-
-        void *p = memmem((void *)seg->start, seg->size, classname, len);
-        if (p)
-            return (uintptr_t)p;
+        const gpwn_seg *seg = &ctx->segs[i];
+        if (addr >= seg->start && end <= seg->start + seg->size)
+            return 1;
     }
     return 0;
 }
 
-static uintptr_t find_ptr_ref(gpwn_libscan_ctx *ctx, uintptr_t target) {
+static int vt_seg_code(const gpwn_libscan_ctx *ctx, uintptr_t addr)
+{
+    if (!addr)
+        return 0;
     for (size_t i = 0; i < ctx->seg_count; i++) {
-        gpwn_seg *seg = &ctx->segs[i];
+        const gpwn_seg *seg = &ctx->segs[i];
+        if (seg->exec && addr >= seg->start && addr < seg->start + seg->size)
+            return 1;
+    }
+    int prot = get_prot(addr);
+    return prot >= 0 && (prot & PROT_EXEC) != 0;
+}
 
-        for (size_t off = 0; off + sizeof(uintptr_t) <= seg->size; off += sizeof(uintptr_t)) {
-            uintptr_t *p = (uintptr_t *)(seg->start + off);
-            if (*p == target)
-                return (uintptr_t)p;
+static int vt_seg_readable(const gpwn_libscan_ctx *ctx, uintptr_t addr, size_t len)
+{
+    if (vt_seg_has(ctx, addr, len))
+        return 1;
+    int prot = get_prot(addr);
+    return prot >= 0 && (prot & PROT_READ) != 0;
+}
+
+static int vt_zti_ok(const gpwn_libscan_ctx *ctx, uintptr_t zti, uintptr_t zts)
+{
+    // Itanium typeinfo is {vptr, name}; validate before trusting the object
+    if (!vt_seg_has(ctx, zti, 2 * sizeof(uintptr_t)))
+        return 0;
+    uintptr_t vptr;
+    uintptr_t name;
+    memcpy(&vptr, (const void *)zti, sizeof(vptr));
+    memcpy(&name, (const void *)(zti + sizeof(uintptr_t)), sizeof(name));
+    if (name != zts)
+        return 0;
+    return vt_seg_readable(ctx, vptr, sizeof(uintptr_t));
+}
+
+static void **vt_table_from_zti(const gpwn_libscan_ctx *ctx, uintptr_t zti)
+{
+    for (size_t si = 0; si < ctx->seg_count; si++) {
+        const gpwn_seg *seg = &ctx->segs[si];
+        for (size_t off = 0; off + sizeof(uintptr_t) <= seg->size;
+             off += sizeof(uintptr_t)) {
+            uintptr_t slot = seg->start + off;
+            uintptr_t v;
+            memcpy(&v, (const void *)slot, sizeof(v));
+            if (v != zti)
+                continue;
+            // the address point is followed by code; offset-to-top precedes it
+            if (!vt_seg_has(ctx, slot - sizeof(uintptr_t),
+                    3 * sizeof(uintptr_t)))
+                continue;
+            uintptr_t top;
+            uintptr_t fn0;
+            memcpy(&top, (const void *)(slot - sizeof(uintptr_t)), sizeof(top));
+            int64_t off_top = (int64_t)top;
+            if (off_top < -((int64_t)1 << 24) || off_top > ((int64_t)1 << 24))
+                continue;
+            memcpy(&fn0, (const void *)(slot + sizeof(uintptr_t)), sizeof(fn0));
+            if (fn0 && !vt_seg_code(ctx, fn0))
+                continue;
+            return (void **)(slot + sizeof(uintptr_t));
         }
     }
     return 0;
 }
 
-static void **scan_vftable_from_zts(gpwn_libscan_ctx *ctx, const char *zts_name) {
-    uintptr_t zts = find_zts(ctx, zts_name);
-    if (!zts)
+static void **vt_from_zts(const gpwn_libscan_ctx *ctx, uintptr_t zts)
+{
+    for (size_t si = 0; si < ctx->seg_count; si++) {
+        const gpwn_seg *seg = &ctx->segs[si];
+        for (size_t off = 0; off + sizeof(uintptr_t) <= seg->size;
+             off += sizeof(uintptr_t)) {
+            uintptr_t slot = seg->start + off;
+            uintptr_t v;
+            memcpy(&v, (const void *)slot, sizeof(v));
+            if (v != zts)
+                continue;
+            if (slot < sizeof(uintptr_t))
+                continue;
+            uintptr_t zti = slot - sizeof(uintptr_t);
+            if (!vt_zti_ok(ctx, zti, zts))
+                continue;
+            void **vt = vt_table_from_zti(ctx, zti);
+            if (vt)
+                return vt;
+        }
+    }
+    return 0;
+}
+
+static void **scan_vftable_from_zts(gpwn_libscan_ctx *ctx, const char *zts_name)
+{
+    size_t len = strlen(zts_name) + 1;
+    for (size_t i = 0; i < ctx->seg_count; i++) {
+        gpwn_seg *seg = &ctx->segs[i];
+        if (seg->writable)
+            continue;
+
+        const uint8_t *base = (const uint8_t *)seg->start;
+        size_t off = 0;
+        while (off + len <= seg->size) {
+            const uint8_t *p = memmem(base + off, seg->size - off,
+                zts_name, len);
+            if (!p)
+                break;
+            void **vt = vt_from_zts(ctx, (uintptr_t)p);
+            if (vt)
+                return vt;
+            off = (size_t)(p - base) + 1;
+        }
+    }
+    return 0;
+}
+
+static int vt_build_symbol(const char *classname, char *out, size_t cap)
+{
+    // Itanium: _ZTV<len>Name or _ZTVN<len>A<len>BE for nested names
+    if (!classname || !*classname || !out || cap < 8)
+        return 0;
+    if (strncmp(classname, "_ZTV", 4) == 0) {
+        size_t n = strlen(classname);
+        if (n + 1 > cap)
+            return 0;
+        memcpy(out, classname, n + 1);
+        return 1;
+    }
+
+    const char *p = classname;
+    while (p[0] == ':' && p[1] == ':')
+        p += 2;
+    if (!*p)
         return 0;
 
-    uintptr_t zts_ref = find_ptr_ref(ctx, zts);
-    if (!zts_ref)
+    int nested = 0;
+    for (const char *q = p; q[0] && q[1]; q++) {
+        if (q[0] == ':' && q[1] == ':') {
+            nested = 1;
+            break;
+        }
+    }
+
+    size_t off = 0;
+    int w;
+    if (nested) {
+        w = snprintf(out, cap, "_ZTVN");
+    } else {
+        w = snprintf(out, cap, "_ZTV");
+    }
+    if (w < 0 || (size_t)w >= cap)
         return 0;
+    off = (size_t)w;
 
-    uintptr_t zti = zts_ref - sizeof(uintptr_t);
-
-    uintptr_t zti_ref = find_ptr_ref(ctx, zti);
-    if (!zti_ref)
-        return 0;
-
-    return (void **)(zti_ref + sizeof(uintptr_t));
+    const char *part = p;
+    while (*part) {
+        const char *sep = strstr(part, "::");
+        size_t plen = sep ? (size_t)(sep - part) : strlen(part);
+        if (!plen)
+            return 0;
+        w = snprintf(out + off, cap - off, "%zu%.*s", plen,
+            (int)plen, part);
+        if (w < 0 || (size_t)w >= cap - off)
+            return 0;
+        off += (size_t)w;
+        if (!sep)
+            break;
+        part = sep + 2;
+    }
+    if (nested) {
+        if (off + 2 > cap)
+            return 0;
+        out[off++] = 'E';
+        out[off] = '\0';
+    }
+    return 1;
 }
 
 static void **scan_vftable(const char *libname, const char *classname) {
@@ -132,29 +280,25 @@ static void **scan_vftable(const char *libname, const char *classname) {
     if (!dl_iterate_phdr(vft_iterate_cb, &ctx) || !ctx.found)
         return 0;
 
-    void **vt = scan_vftable_from_zts(&ctx, classname);
-    if (vt)
-        return vt;
-
-    int written = snprintf(abi_name, sizeof(abi_name), "%zu%s", strlen(classname), classname);
-    if (written < 0 || (size_t)written >= sizeof(abi_name))
-        return 0;
-
-    return scan_vftable_from_zts(&ctx, abi_name);
+    void **vt = 0;
+    if (vt_build_symbol(classname, abi_name, sizeof(abi_name))) {
+        // typeinfo name is the _ZTV symbol without its prefix, e.g.
+        // N5outer5InnerE; the old scan only matched global names.
+        vt = scan_vftable_from_zts(&ctx, abi_name + 4);
+        if (vt)
+            return vt;
+    }
+    return scan_vftable_from_zts(&ctx, classname);
 }
 
 GPWNAPI void **get_vftable_ptr(const char *libname, const char *classname) {
     char sym[4096];
-    size_t class_len;
 
     if (!libname || !*libname || !classname || !*classname)
         return 0;
 
-    class_len = strnlen(classname, 4096);
-    if (class_len >= 4096 - 7)
+    if (!vt_build_symbol(classname, sym, sizeof(sym)))
         return 0;
-
-    snprintf(sym, sizeof(sym), "_ZTV%zu%s", class_len, classname);
 
     void *vtable_addr = gpwn_dlsym(libname, sym);
     if (vtable_addr)
@@ -178,28 +322,51 @@ GPWNAPI void *hook_vft(void **vftable, size_t idx, void *newfunc) {
     return old_func;
 }
 
-static proc_map *g_vt_maps;
-static unsigned int g_vt_nmaps;
+typedef struct {
+    proc_map *v;
+    unsigned int n;
+} vt_mapset;
 
-static void vt_load_maps(const char *lib) {
-    if (!get_lib_maps(lib, &g_vt_maps, &g_vt_nmaps)) {
-        g_vt_maps = NULL;
-        g_vt_nmaps = 0;
+static int vt_maps_load(const char *lib, vt_mapset *m)
+{
+    m->v = 0;
+    m->n = 0;
+    const char *want = (lib && *lib) ? lib : 0;
+    unsigned int n = get_proc_map_count(want);
+    if (!n)
+        return 0;
+    proc_map *v = calloc(n, sizeof(*v));
+    if (!v)
+        return 0;
+    n = get_proc_map(want, v, n);
+    if (!n) {
+        free(v);
+        return 0;
     }
+    m->v = v;
+    m->n = n;
+    return 1;
 }
 
-static int vt_prot(uintptr_t addr) {
-    for (unsigned int i = 0; i < g_vt_nmaps; i++) {
-        if (addr >= g_vt_maps[i].start && addr < g_vt_maps[i].end)
-            return g_vt_maps[i].prot;
+static void vt_maps_free(vt_mapset *m)
+{
+    free(m->v);
+    m->v = 0;
+    m->n = 0;
+}
+
+static int vt_prot(const vt_mapset *m, uintptr_t addr) {
+    for (unsigned int i = 0; i < m->n; i++) {
+        if (addr >= m->v[i].start && addr < m->v[i].end)
+            return m->v[i].prot;
     }
     return -1;
 }
 
-static int vt_code(uintptr_t addr) {
+static int vt_code(const vt_mapset *m, uintptr_t addr) {
     if (!addr)
         return 0;
-    int prot = vt_prot(addr);
+    int prot = vt_prot(m, addr);
     if (prot < 0)
         prot = get_prot(addr);
     if (prot < 0)
@@ -214,15 +381,15 @@ static uintptr_t vt_q(uintptr_t slot) {
     return (uintptr_t)pac_strip((void *)v);
 }
 
-static int vt_readable(uintptr_t addr, size_t len) {
+static int vt_readable(const vt_mapset *m, uintptr_t addr, size_t len) {
     if (!addr)
         return 0;
     uintptr_t end = 0;
-    for (unsigned int i = 0; i < g_vt_nmaps; i++) {
-        if (addr >= g_vt_maps[i].start && addr < g_vt_maps[i].end) {
-            if (!(g_vt_maps[i].prot & PROT_READ))
+    for (unsigned int i = 0; i < m->n; i++) {
+        if (addr >= m->v[i].start && addr < m->v[i].end) {
+            if (!(m->v[i].prot & PROT_READ))
                 return 0;
-            end = g_vt_maps[i].end;
+            end = m->v[i].end;
             break;
         }
     }
@@ -234,25 +401,26 @@ static int vt_readable(uintptr_t addr, size_t len) {
     return end && addr + len <= end;
 }
 
-static int vt_is_slot(uintptr_t slot, const char *lib) {
-    (void)lib;
-    if (!vt_readable(slot, sizeof(uintptr_t)))
+static int vt_is_slot(const vt_mapset *m, uintptr_t slot) {
+    if (!vt_readable(m, slot, sizeof(uintptr_t)))
         return 0;
-    return vt_code(vt_q(slot));
+    return vt_code(m, vt_q(slot));
 }
 
-static int vt_run(uintptr_t slot, const char *lib, gpwn_vt *out, size_t max) {
-    if (!vt_is_slot(slot, lib))
+static int vt_run(const vt_mapset *m, uintptr_t slot, gpwn_vt *out,
+    size_t max) {
+    if (!vt_is_slot(m, slot))
         return 0;
 
     uintptr_t head = slot;
     size_t guard = 0;
-    while (guard++ < max && head >= sizeof(uintptr_t) && vt_is_slot(head - sizeof(uintptr_t), lib))
+    while (guard++ < max && head >= sizeof(uintptr_t)
+        && vt_is_slot(m, head - sizeof(uintptr_t)))
         head -= sizeof(uintptr_t);
 
     uintptr_t tail = slot;
     guard = 0;
-    while (guard++ < max && vt_is_slot(tail + sizeof(uintptr_t), lib))
+    while (guard++ < max && vt_is_slot(m, tail + sizeof(uintptr_t)))
         tail += sizeof(uintptr_t);
 
     out->head = head;
@@ -270,13 +438,13 @@ GPWNAPI int vt_find(uintptr_t fn, const char *lib,
         return -1;
     fn = (uintptr_t)pac_strip((void *)fn);
 
-    vt_load_maps(lib);
-    if (!g_vt_nmaps)
+    vt_mapset maps;
+    if (!vt_maps_load(lib, &maps))
         return -1;
 
     size_t n = 0;
-    for (unsigned int i = 0; i < g_vt_nmaps; i++) {
-        proc_map *m = &g_vt_maps[i];
+    for (unsigned int i = 0; i < maps.n; i++) {
+        proc_map *m = &maps.v[i];
         if (m->prot & PROT_EXEC)
             continue;
         if (!(m->prot & PROT_READ))
@@ -287,7 +455,7 @@ GPWNAPI int vt_find(uintptr_t fn, const char *lib,
             if (vt_q(a) != fn)
                 continue;
             gpwn_vt one;
-            if (!vt_run(a, lib, &one, 0x4000))
+            if (!vt_run(&maps, a, &one, 0x4000))
                 continue;
             int dup = 0;
             for (size_t k = 0; k < n; k++) {
@@ -305,6 +473,7 @@ GPWNAPI int vt_find(uintptr_t fn, const char *lib,
     }
 
 done:
+    vt_maps_free(&maps);
     if (nout)
         *nout = n;
     return n ? 0 : -1;

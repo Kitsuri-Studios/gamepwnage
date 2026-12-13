@@ -44,8 +44,13 @@ GPWNAPI int crash_set_dump_file(const char *path);
 GPWNAPI void crash_manual_dump(const char *reason);
 GPWNAPI int crash_is_active(void);
 
-GPWNAPI int backtrace(void **frames, int max);
-GPWNAPI int backtrace_from_ucontext(ucontext_t *uc, void **frames, int max);
+GPWNAPI int gpwn_backtrace(void **frames, int max);
+GPWNAPI int gpwn_backtrace_from_ucontext(ucontext_t *uc, void **frames, int max);
+GPWNAPI int gpwn_format_frame(void *pc, char *buf, size_t buflen);
+
+/* Compatibility aliases; hidden and weak so libc backtrace is not interposed. */
+int backtrace(void **frames, int max);
+int backtrace_from_ucontext(ucontext_t *uc, void **frames, int max);
 GPWNAPI int format_frame(void *pc, char *buf, size_t buflen);
 
 GPWNAPI int sigill_probe(void (*fn)(void));

@@ -48,6 +48,18 @@ static void report_fail(gpwn_derive_report *rep, unsigned ri,
         rep->missed++;
 }
 
+static void mark_multi(gpwn_slot *slots, size_t nslots, const char *name) {
+    gpwn_slot *s = slot_find(slots, nslots, name);
+    if (s)
+        s->flags |= GPWN_SLOT_MULTI;
+}
+
+static void report_multi(gpwn_slot *slots, size_t nslots,
+    gpwn_derive_report *rep, unsigned ri, const char *slot, const char *msg) {
+    mark_multi(slots, nslots, slot);
+    report_fail(rep, ri, slot, msg, 1);
+}
+
 static int set_slot(gpwn_slot *slots, size_t nslots, const char *name,
     uintptr_t addr, gpwn_derive_report *rep) {
     gpwn_slot *s = slot_find(slots, nslots, name);
@@ -88,10 +100,23 @@ static size_t rule_back(const gpwn_derive_ctx *ctx, size_t rule_back) {
     return ctx->max_back ? ctx->max_back : 0x1000u;
 }
 
-/* O2 often has no next prologue, so fn_size runs to the scan cap and walks off the fn */
+static size_t scan_cap(const void *fn, size_t want) {
+    if (!fn || !want)
+        return 0;
+    uintptr_t base = (uintptr_t)fn & ~1ull;
+    uintptr_t end = get_map_end(base);
+    if (!end || end <= base)
+        return 0;
+    size_t room = (size_t)(end - base);
+    return want < room ? want : room;
+}
+
+/* no boundary: fall back to an explicit map-clamped scan window, not max_fwd */
 static size_t rule_flen(const void *fn, size_t span, gpwn_isa isa) {
     size_t s = fn_span(fn, span, isa);
-    return s ? s : fn_size(fn, span, isa);
+    if (s)
+        return s;
+    return scan_cap(fn, span);
 }
 
 static int unique_str_xref(const char *lib, const char *str,
@@ -126,28 +151,31 @@ static int unique_byte_pat(const char *lib, const char *sig,
     void **out, int *multi) {
     *out = NULL;
     *multi = 0;
-    if (!lib || !sig)
+    if (!sig)
         return 0;
     sigscan_handle *h = sigscan_setup(sig, lib, GPWN_SIGSCAN_XMEM);
     if (!h)
         return 0;
     void *a = get_sigscan_result(h);
-    void *b = a ? get_sigscan_result(h) : NULL;
-    sigscan_cleanup(h);
-    if (!a)
+    if (a == (void *)-1 || !a) {
+        sigscan_cleanup(h);
         return 0;
-    if (b) {
+    }
+    void *b = get_sigscan_result(h);
+    if (b != (void *)-1) {
         *multi = 1;
+        sigscan_cleanup(h);
         return 0;
     }
     *out = a;
+    sigscan_cleanup(h);
     return 1;
 }
 
 /* the same bytes can show up in two maps. count one string, not two. */
-static size_t dedupe_str_results(void **hits, size_t ns) {
+static size_t dedupe_str_results(void **hits, size_t ns, size_t nbytes) {
     size_t out = 0;
-    if (!hits || !ns)
+    if (!hits || !ns || !nbytes)
         return 0;
     for (size_t i = 0; i < ns; i++) {
         const char *a = (const char *)hits[i];
@@ -155,7 +183,7 @@ static size_t dedupe_str_results(void **hits, size_t ns) {
             continue;
         int dup = 0;
         for (size_t j = 0; j < out; j++) {
-            if (strcmp((const char *)hits[j], a) == 0) {
+            if (memcmp((const char *)hits[j], a, nbytes) == 0) {
                 dup = 1;
                 break;
             }
@@ -222,7 +250,10 @@ static int apply_rule(const gpwn_derive_ctx *ctx, gpwn_isa isa,
         int sf = r->str_flags ? r->str_flags : (GPWN_STR_NUL | GPWN_STR_RODATA);
         void *hits[4];
         size_t ns = find_str_n(ctx->lib, r->str, sf, hits, 4);
-        ns = dedupe_str_results(hits, ns);
+        size_t nbytes = strlen(r->str);
+        if (sf & GPWN_STR_NUL)
+            nbytes++;
+        ns = dedupe_str_results(hits, ns, nbytes);
         if (!ns) {
             if (req) {
                 report_fail(rep, ri, r->out, "str_xref miss", 0);
@@ -232,7 +263,7 @@ static int apply_rule(const gpwn_derive_ctx *ctx, gpwn_isa isa,
         }
         if (ns > 1) {
             if (req) {
-                report_fail(rep, ri, r->out, "multi str", 1);
+                report_multi(slots, nslots, rep, ri, r->out, "multi str");
                 return 0;
             }
             return 1;
@@ -248,7 +279,7 @@ static int apply_rule(const gpwn_derive_ctx *ctx, gpwn_isa isa,
             return 1;
         }
         if (uniq && nx > 1) {
-            report_fail(rep, ri, r->out, "multi str/xref", 1);
+            report_multi(slots, nslots, rep, ri, r->out, "multi str/xref");
             return 0;
         }
         if (r->nth >= nx) {
@@ -416,16 +447,17 @@ static int apply_rule(const gpwn_derive_ctx *ctx, gpwn_isa isa,
         uintptr_t callees[64];
         size_t nc = fn_call_cluster((void *)in->addr, flen, isa, callees, 64);
         if (r->outs && r->nouts) {
+            size_t fill = nc < r->nouts ? nc : r->nouts;
+            for (size_t i = 0; i < fill; i++) {
+                if (!set_slot(slots, nslots, r->outs[i], callees[i], rep))
+                    return 0;
+            }
             if (nc < r->nouts) {
                 if (req) {
                     report_fail(rep, ri, r->outs[nc], "cluster short", 0);
                     return 0;
                 }
                 return 1;
-            }
-            for (size_t i = 0; i < r->nouts; i++) {
-                if (!set_slot(slots, nslots, r->outs[i], callees[i], rep))
-                    return 0;
             }
             return 1;
         }
@@ -490,7 +522,7 @@ static int apply_rule(const gpwn_derive_ctx *ctx, gpwn_isa isa,
         int ok = unique_byte_pat(ctx->lib, r->str, &hit, &multi);
         if (!ok) {
             if (multi && uniq) {
-                report_fail(rep, ri, r->out, "multi byte_pat", 1);
+                report_multi(slots, nslots, rep, ri, r->out, "multi byte_pat");
                 return 0;
             }
             if (req) {
@@ -524,8 +556,13 @@ static int apply_rule(const gpwn_derive_ctx *ctx, gpwn_isa isa,
         if (!need_slot(slots, nslots, r->in, ri, req, rep, &in))
             return req ? 0 : 1;
         size_t flen = fn_span((void *)in->addr, span, isa);
-        if (r->max_fwd && flen < r->max_fwd)
-            flen = r->max_fwd < span ? r->max_fwd : span;
+        if (!flen) {
+            if (req) {
+                report_fail(rep, ri, r->out, "no fn span", 0);
+                return 0;
+            }
+            return 1;
+        }
         gpwn_fn_pred pred;
         memset(&pred, 0, sizeof(pred));
         pred.size_min = r->size_min;
@@ -554,7 +591,7 @@ static int apply_rule(const gpwn_derive_ctx *ctx, gpwn_isa isa,
         uintptr_t hits[32];
         size_t nh = fn_bl_where_n((void *)in->addr, flen, isa, &pred, hits, 32);
         if (uniq && nh > 1) {
-            report_fail(rep, ri, r->out, "multi bl_where", 1);
+            report_multi(slots, nslots, rep, ri, r->out, "multi bl_where");
             return 0;
         }
         if (r->nth >= nh) {
@@ -572,7 +609,7 @@ static int apply_rule(const gpwn_derive_ctx *ctx, gpwn_isa isa,
         gpwn_slot *in = NULL;
         if (!need_slot(slots, nslots, r->in, ri, req, rep, &in))
             return req ? 0 : 1;
-        size_t flen = fn_span((void *)in->addr, span, isa);
+        size_t flen = rule_flen((void *)in->addr, span, isa);
         void *hit = fn_find_mask((void *)in->addr, flen, r->pat, r->bmask, r->plen);
         if (!hit) {
             if (req) {
@@ -590,8 +627,13 @@ static int apply_rule(const gpwn_derive_ctx *ctx, gpwn_isa isa,
         if (!need_slot(slots, nslots, r->in, ri, req, rep, &in))
             return req ? 0 : 1;
         size_t flen = fn_span((void *)in->addr, span, isa);
-        if (r->max_fwd && flen < r->max_fwd)
-            flen = r->max_fwd < span ? r->max_fwd : span;
+        if (!flen) {
+            if (req) {
+                report_fail(rep, ri, r->out, "no fn span", 0);
+                return 0;
+            }
+            return 1;
+        }
         gpwn_xref refs[64];
         size_t nr = fn_data_refs((void *)in->addr, flen, isa, refs, 64);
         if (r->nth >= nr) {
@@ -618,7 +660,7 @@ static int apply_rule(const gpwn_derive_ctx *ctx, gpwn_isa isa,
             return 1;
         }
         if (nh > 1 && uniq) {
-            report_fail(rep, ri, r->out, "multi str_with", 1);
+            report_multi(slots, nslots, rep, ri, r->out, "multi str_with");
             return 0;
         }
         void *addr = hits[0].site;
@@ -680,7 +722,7 @@ static int apply_rule(const gpwn_derive_ctx *ctx, gpwn_isa isa,
             hits[nh++] = a;
         }
         if (uniq && nh > 1) {
-            report_fail(rep, ri, r->out, "multi bl_caller", 1);
+            report_multi(slots, nslots, rep, ri, r->out, "multi bl_caller");
             return 0;
         }
         if (r->nth >= nh) {
@@ -721,7 +763,7 @@ static int apply_rule(const gpwn_derive_ctx *ctx, gpwn_isa isa,
                 while (cnt < 2 && vt_pick(in->addr, &pred, cnt, ctx->lib, isa))
                     cnt++;
                 if (cnt > 1) {
-                    report_fail(rep, ri, r->out, "vt_pick multi", 1);
+                    report_multi(slots, nslots, rep, ri, r->out, "vt_pick multi");
                     return 0;
                 }
             }

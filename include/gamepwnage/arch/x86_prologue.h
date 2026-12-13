@@ -9,7 +9,7 @@
 
 #pragma once
 
-#include "arch/decode.h"
+#include "decode.h"
 
 #ifdef __cplusplus
 extern "C" {

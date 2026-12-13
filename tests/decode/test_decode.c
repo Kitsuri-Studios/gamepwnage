@@ -84,6 +84,25 @@ static int test_x86_call(void)
 	return 0;
 }
 
+static int test_x86_vex(void)
+{
+	uint8_t vaddps[] = { 0xc5, 0xf4, 0x58, 0xc2 };
+	uint8_t vzero[] = { 0xc5, 0xf8, 0x77 };
+	uint8_t evex[] = { 0x62, 0xf1, 0x7c, 0x48, 0x58, 0xc2 };
+	gpwn_x86_insn insn;
+
+	memset(&insn, 0, sizeof(insn));
+	TEST_REQUIRE(x86_decode(vaddps, sizeof(vaddps), 1, &insn)
+		&& insn.len == 4, "vex vaddps length");
+	memset(&insn, 0, sizeof(insn));
+	TEST_REQUIRE(x86_decode(vzero, sizeof(vzero), 1, &insn)
+		&& insn.len == 3, "vex vzeroupper length");
+	memset(&insn, 0, sizeof(insn));
+	TEST_REQUIRE(x86_decode(evex, sizeof(evex), 1, &insn)
+		&& insn.len == 6, "evex vaddps length");
+	return 0;
+}
+
 static int test_x86_prologue(void)
 {
 	uint8_t push_rbp[] = { 0x55, 0x48, 0x89, 0xE5 }; /* push rbp; mov rbp,rsp */
@@ -105,4 +124,5 @@ TEST_MAIN("decode",
 	TEST_CASE(test_a64_prologue),
 	TEST_CASE(test_a32_bl),
 	TEST_CASE(test_x86_call),
+	TEST_CASE(test_x86_vex),
 	TEST_CASE(test_x86_prologue))

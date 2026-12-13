@@ -9,7 +9,10 @@
 static int test_bad_and_null(void)
 {
 	TEST_REQUIRE(!sigscan_setup("ZZ ZZ", 0, 0), "sigscan bad sig passed");
+	TEST_REQUIRE(!sigscan_setup(0, 0, 0), "sigscan null sig passed");
+	TEST_REQUIRE(!sigscan_setup("", 0, 0), "sigscan empty sig passed");
 	TEST_REQUIRE(get_sigscan_result(0) == (void *)-1, "sigscan null handle");
+	TEST_REQUIRE(sigscan_status(0) == -1, "sigscan null status");
 	sigscan_cleanup(0);
 	return 0;
 }
@@ -77,6 +80,39 @@ static int test_find_blob(void)
 	return 0;
 }
 
+static int test_nibble_wildcard(void)
+{
+	size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+	uint8_t *reg = mmap(0, ps, PROT_READ | PROT_WRITE,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	uint8_t *plant;
+	uint8_t blob[4] = { 0xab, 0xcd, 0xef, 0x12 };
+	sigscan_handle *h;
+	void *r;
+	int found = 0;
+
+	TEST_REQUIRE(reg != MAP_FAILED, "nibble mmap");
+	plant = reg + 128;
+	memcpy(plant, blob, sizeof(blob));
+	h = sigscan_setup("AB C? EF 12", 0, 0);
+	TEST_REQUIRE(h != 0, "nibble setup");
+	for (int i = 0; i < 16; i++) {
+		r = get_sigscan_result(h);
+		if (r == (void *)-1)
+			break;
+		if (r == (void *)plant) {
+			found = 1;
+			break;
+		}
+	}
+	TEST_REQUIRE(sigscan_status(h) == 1, "nibble scan status");
+	sigscan_cleanup(h);
+	munmap(reg, ps);
+	TEST_REQUIRE(found, "nibble wildcard miss");
+	return 0;
+}
+
 TEST_MAIN("memscan",
 	TEST_CASE(test_bad_and_null),
-	TEST_CASE(test_find_blob))
+	TEST_CASE(test_find_blob),
+	TEST_CASE(test_nibble_wildcard))

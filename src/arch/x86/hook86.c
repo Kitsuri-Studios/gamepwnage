@@ -22,44 +22,47 @@
 
 GPWNAPI uintptr_t hook_x86(void *AddresstoHook, void *hookFunAddr, size_t len)
 {
-    if (len < 5)
-    {
-        // relative JMP E9 needs at least 5 bytes
-        GPWN_LOG("hook_x86() error: not enough memory to place a hook\n");
+    uint8_t code[32];
+    size_t need;
+    int64_t rel;
+
+    if (!AddresstoHook || !hookFunAddr || len < 5)
         return 0;
-    }
-
-    // align to page boundaries before changing memory protection
-    size_t page_size = sysconf(_SC_PAGESIZE);
-
-    uintptr_t addr = (uintptr_t)AddresstoHook;
-    uintptr_t aligned_addr = addr & ~(page_size - 1);
-    size_t aligned_size = ((addr + len + page_size - 1) & ~(page_size - 1)) - aligned_addr;
-    int old_protection = get_prot(aligned_addr);
-    if (old_protection == -1) {
-        GPWN_LOG("hook_x86() error: no prot at %p\n", AddresstoHook);
-        return 0;
-    }
-    if (mprotect((void *) aligned_addr, aligned_size, PROT_READ | PROT_WRITE | PROT_EXEC) == -1)
+    if (len > sizeof(code))
+        len = sizeof(code);
     {
-        GPWN_LOG("hook_x86() error: error changing memory protection: %s\n", strerror(errno));
-        return 0;
+        size_t off = 0;
+        while (off < len) {
+            size_t l = x86_insn_len((const uint8_t *)AddresstoHook + off,
+                len - off,
+#if defined(__x86_64__) || defined(__amd64__)
+                1
+#else
+                0
+#endif
+            );
+            if (!l || l > len - off)
+                return 0;
+            off += l;
+        }
     }
-
-    // fill with NOPs then write relative JMP E9 over the start
-    memset(AddresstoHook, 0x90, len);
-
-    uint32_t RelativeAddress = ((uintptr_t)hookFunAddr - ((uintptr_t)AddresstoHook + 5));
-
-    *(unsigned char *)AddresstoHook = 0xE9;
-    memcpy((void *)((uintptr_t)AddresstoHook + 1), &RelativeAddress, 4);
-    clear_cache(AddresstoHook, (uint8_t *)AddresstoHook + len);
-
-    // put original protection back after the patch
-    if (mprotect((void *) aligned_addr, aligned_size, old_protection) == -1)
+    memset(code, 0x90, len);
+    rel = (int64_t)(uintptr_t)hookFunAddr
+        - ((int64_t)(uintptr_t)AddresstoHook + 5);
+#if defined(__x86_64__) || defined(__amd64__)
+    if (rel < INT32_MIN || rel > INT32_MAX) {
+        need = x86_emit_abs_jump(code, (uintptr_t)hookFunAddr);
+        if (!need || need > len)
+            return 0;
+    } else
+#endif
     {
-        GPWN_LOG("hook_x86() warning: error changing memory protection: %s\n", strerror(errno));
-
+        code[0] = 0xe9;
+        int32_t delta = (int32_t)rel;
+        memcpy(code + 1, &delta, sizeof(delta));
+        need = 5;
     }
+    if (!write_mem(AddresstoHook, code, len))
+        return 0;
     return (uintptr_t)AddresstoHook + len;
 }

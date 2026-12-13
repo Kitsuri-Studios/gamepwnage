@@ -11,7 +11,8 @@
 #include "arch/arm_decode.h"
 
 GPWNAPI int a32_is_b_bl(uint32_t i) {
-    return (i & 0x0e000000u) == 0x0a000000u;
+    return (i & 0x0e000000u) == 0x0a000000u
+        && (i & 0xfe000000u) != 0xfa000000u;
 }
 GPWNAPI int a32_is_bl(uint32_t i) {
     return a32_is_b_bl(i) && ((i & 0x01000000u) != 0);
@@ -164,13 +165,13 @@ GPWNAPI uintptr_t t32_adr_target(uint16_t hw1, uint16_t hw2, uintptr_t pc) {
     unsigned imm3 = (hw2 >> 12) & 7;
     unsigned imm8 = hw2 & 0xff;
     unsigned imm = (i << 11) | (imm3 << 8) | imm8;
-    uintptr_t base = pc + 4;
+    uintptr_t base = (pc + 4) & ~(uintptr_t)3;
     return (o1 && o2) ? base - imm : base + imm;
 }
 
 GPWNAPI uintptr_t t32_ldr_lit_target(uint16_t hw1, uint16_t hw2, uintptr_t pc) {
     int u = (hw1 >> 7) & 1;
     int imm12 = hw2 & 0xfff;
-    uintptr_t base = pc + 4;
+    uintptr_t base = (pc + 4) & ~(uintptr_t)3;
     return u ? base + (unsigned)imm12 : base - (unsigned)imm12;
 }

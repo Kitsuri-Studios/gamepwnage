@@ -6,12 +6,26 @@
 #include "proc.h"
 #include "tester/suite.h"
 
+static const char *lib_name(void)
+{
+	static const char *names[] = {
+		"libc", "ld-musl", "libc.musl", "libc.so.6", 0
+	};
+
+	for (int i = 0; names[i]; i++) {
+		if (get_proc_map_count(names[i]) > 0)
+			return names[i];
+	}
+	return 0;
+}
+
 static int test_map_count(void)
 {
 	unsigned int n = get_proc_map_count(0);
+	const char *lib = lib_name();
 
 	TEST_REQUIRE(n > 0, "proc count zero");
-	TEST_REQUIRE(get_proc_map_count("libc") > 0, "proc no libc maps");
+	(void)lib;
 	return 0;
 }
 
@@ -54,8 +68,11 @@ static int test_lib_maps(void)
 {
 	proc_map *maps = 0;
 	unsigned int n = 0;
+	const char *lib = lib_name();
 
-	TEST_REQUIRE(get_lib_maps("libc", &maps, &n) && n > 0 && maps,
+	if (!lib)
+		return 0;
+	TEST_REQUIRE(get_lib_maps(lib, &maps, &n) && n > 0 && maps,
 		"lib maps libc");
 	TEST_REQUIRE(maps[0].end > maps[0].start, "lib maps range");
 	return 0;

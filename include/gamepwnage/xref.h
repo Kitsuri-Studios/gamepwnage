@@ -55,6 +55,7 @@ GPWNAPI void *xref_first(const char *libname, void *target, unsigned kinds);
 GPWNAPI size_t xref_n(const char *libname, void *target, unsigned kinds,
     gpwn_xref *out, size_t max);
 GPWNAPI int xref_cache(const char *libname);
+GPWNAPI void xref_invalidate(void);
 
 /* isa != HOST for offline buf */
 GPWNAPI size_t xref_buf(const void *code, size_t code_len, uintptr_t code_va,
@@ -121,6 +122,10 @@ inline size_t xref_n(const char *lib, void *target, gpwn_xref *out, size_t max,
 
 inline int xref_cache(const char *lib) {
     return ::xref_cache(lib);
+}
+
+inline void xref_invalidate() {
+    ::xref_invalidate();
 }
 
 template <size_t N>

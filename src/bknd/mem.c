@@ -37,56 +37,101 @@ GPWNAPI void clear_cache(void *start, void *end)
 #endif
 }
 
-GPWNAPI bool write_mem(void *dest, void *src, size_t len)
+static int page_run(int *prot, size_t n, size_t i, int mask, int want)
 {
-    // mprotect is page sized. the write may start mid page.
-    size_t page_size = sysconf(_SC_PAGESIZE);
-    uintptr_t addr = (uintptr_t)dest;
-    uintptr_t aligned_addr = addr & ~(page_size - 1);
-    size_t aligned_size = ((addr + len + page_size - 1)
-        & ~(page_size - 1)) - aligned_addr;
-    // old prot has to be restored, so read it before the write
-    int old_protection = get_prot(aligned_addr);
-    if(old_protection == -1)
-    {
-        GPWN_LOG("write_mem() failed at address %p :"
-            " couldn't retrive memory protection.\n", (void*)addr);
-        return false;
-    }
+    size_t j = i + 1;
+    int base = prot[i] & ~mask;
 
-    // code pages are not writable. keep exec if it was already executable.
-    if(!(old_protection & PROT_WRITE)) {
-        int want = (old_protection & PROT_EXEC)
-            ? (PROT_READ | PROT_WRITE | PROT_EXEC)
-            : (old_protection | PROT_WRITE);
-        if (mprotect((void *)aligned_addr, aligned_size, want) == -1) {
-            GPWN_LOG("write_mem() failed at address %p :"
-                " could't set memory protection.\n", (void*)addr);
-            return false;
-        }
-    }
-    memcpy(dest, src, len);
-    if (old_protection & PROT_EXEC)
-        clear_cache(dest, (uint8_t *)dest + len);
-    // a page left writable stays open to later corruption
-    if(!(old_protection & PROT_WRITE)) {
-        if (mprotect((void *)aligned_addr, aligned_size, old_protection) == -1) {
-            GPWN_LOG("write_mem() warning at address %p :"
-                " could't restore memory protection.\n", (void*)addr);
-        }
-    }
-    return true;
+    while (j < n && (prot[j] & ~mask) == base && (prot[j] & mask) != want)
+        j++;
+    return (int)j;
 }
 
+static long page_size_cached(void)
+{
+    static long page;
+    if (!page)
+        page = sysconf(_SC_PAGESIZE);
+    return page;
+}
+
+GPWNAPI bool write_mem(void *dest, void *src, size_t len)
+{
+    if (!dest || !src || !len)
+        return false;
+    long page = page_size_cached();
+    if (page <= 0)
+        return false;
+    uintptr_t addr = (uintptr_t)dest;
+    uintptr_t end = addr + len;
+    if (end < addr)
+        return false;
+    uintptr_t first = addr & ~((uintptr_t)page - 1);
+    uintptr_t last = (end - 1) & ~((uintptr_t)page - 1);
+    size_t count = (size_t)((last - first) / (uintptr_t)page) + 1;
+    int local[16];
+    int *prot = count <= 16 ? local : malloc(count * sizeof(int));
+    bool ok = true;
+
+    if (!prot)
+        return false;
+    for (size_t i = 0; i < count; i++) {
+        prot[i] = get_prot(first + i * (uintptr_t)page);
+        if (prot[i] < 0) {
+            ok = false;
+            goto out;
+        }
+    }
+    for (size_t i = 0; i < count;) {
+        if (prot[i] & PROT_WRITE) {
+            i++;
+            continue;
+        }
+        int j = page_run(prot, count, i, PROT_WRITE, PROT_WRITE);
+        if (mprotect((void *)(first + i * (uintptr_t)page),
+                (size_t)(j - (int)i) * (uintptr_t)page,
+                prot[i] | PROT_WRITE) != 0) {
+            ok = false;
+            goto restore;
+        }
+        i = (size_t)j;
+    }
+    memcpy(dest, src, len);
+    for (size_t i = 0; i < count; i++) {
+        if (prot[i] & PROT_EXEC) {
+            clear_cache(dest, (uint8_t *)dest + len);
+            break;
+        }
+    }
+restore:
+    for (size_t i = 0; i < count;) {
+        if (prot[i] & PROT_WRITE) {
+            i++;
+            continue;
+        }
+        int j = page_run(prot, count, i, PROT_WRITE, PROT_WRITE);
+        if (mprotect((void *)(first + i * (uintptr_t)page),
+                (size_t)(j - (int)i) * (uintptr_t)page, prot[i]) != 0) {
+            GPWN_LOG("write_mem() warning at %p: restore failed\n",
+                (void *)addr);
+            ok = false;
+        }
+        i = (size_t)j;
+    }
+out:
+    if (prot != local)
+        free(prot);
+    return ok;
+}
 
 GPWNAPI bool write_mem_expect(void *dest, void *src, size_t len, const void *expect)
 {
-    // another writer may have won the race. do not patch bytes we do not recognize.
     if (!dest || !src || !len || !expect)
         return false;
     uint8_t stack_buf[64];
     uint8_t *got = stack_buf;
     uint8_t *heap = 0;
+
     if (len > sizeof(stack_buf)) {
         heap = (uint8_t *)malloc(len);
         if (!heap)
@@ -99,38 +144,70 @@ GPWNAPI bool write_mem_expect(void *dest, void *src, size_t len, const void *exp
     free(heap);
     return ok;
 }
+
 GPWNAPI bool read_mem(void *dest, void *src, size_t len)
 {
-    // mprotect is page sized. the read may start mid page.
-    size_t page_size = sysconf(_SC_PAGESIZE);
+    if (!dest || !src || !len)
+        return false;
+    long page = page_size_cached();
+    if (page <= 0)
+        return false;
     uintptr_t addr = (uintptr_t)src;
-    uintptr_t aligned_addr = addr & ~(page_size - 1);
-    size_t aligned_size = ((addr + len + page_size - 1) & ~(page_size - 1)) - aligned_addr;
-    // some maps are not readable until we add PROT_READ
-    int old_protection = get_prot(aligned_addr);
-    if(old_protection == -1)
-    {
-        GPWN_LOG("read_mem() failed at address %p :"
-            " couldn't retrive memory protection.\n", (void*)addr);
+    uintptr_t end = addr + len;
+    if (end < addr)
         return false;
-    }
-    // a page without read faults the copy add read, do not drop the other bits.
-    if (mprotect((void *)aligned_addr, aligned_size,
-            old_protection | PROT_READ) == -1) {
-        GPWN_LOG("read_mem() failed at address %p :"
-            " could't set memory protection.\n", (void*)addr);
+    uintptr_t first = addr & ~((uintptr_t)page - 1);
+    uintptr_t last = (end - 1) & ~((uintptr_t)page - 1);
+    size_t count = (size_t)((last - first) / (uintptr_t)page) + 1;
+    int local[16];
+    int *prot = count <= 16 ? local : malloc(count * sizeof(int));
+    bool ok = true;
+
+    if (!prot)
         return false;
-    }
-    memcpy(dest, src, len);
-    // only restore if we added read an already readable page was left alone.
-    if((old_protection & PROT_READ) != PROT_READ) {
-        if (mprotect((void *)aligned_addr, aligned_size, old_protection) == -1) {
-            GPWN_LOG("read_mem() warning at address %p :"
-                " could't restore memory protection.\n", (void*)addr);
+    for (size_t i = 0; i < count; i++) {
+        prot[i] = get_prot(first + i * (uintptr_t)page);
+        if (prot[i] < 0) {
+            ok = false;
+            goto out;
         }
     }
-    return true;
+    for (size_t i = 0; i < count;) {
+        if (prot[i] & PROT_READ) {
+            i++;
+            continue;
+        }
+        int j = page_run(prot, count, i, PROT_READ, PROT_READ);
+        if (mprotect((void *)(first + i * (uintptr_t)page),
+                (size_t)(j - (int)i) * (uintptr_t)page,
+                prot[i] | PROT_READ) != 0) {
+            ok = false;
+            goto restore;
+        }
+        i = (size_t)j;
+    }
+    memcpy(dest, src, len);
+restore:
+    for (size_t i = 0; i < count;) {
+        if (prot[i] & PROT_READ) {
+            i++;
+            continue;
+        }
+        int j = page_run(prot, count, i, PROT_READ, PROT_READ);
+        if (mprotect((void *)(first + i * (uintptr_t)page),
+                (size_t)(j - (int)i) * (uintptr_t)page, prot[i]) != 0) {
+            GPWN_LOG("read_mem() warning at %p: restore failed\n",
+                (void *)addr);
+            ok = false;
+        }
+        i = (size_t)j;
+    }
+out:
+    if (prot != local)
+        free(prot);
+    return ok;
 }
+
 GPWNAPI uintptr_t get_addr(uintptr_t Baseaddr, uintptr_t offsets[], int TotalOffset)
 {
     // each step is a load then an add, null in the chain means the pointer is dead.
@@ -174,10 +251,9 @@ static void *mmap_slot(uintptr_t slot, size_t size, int prot,
 
 GPWNAPI void *mmap_near(void *hint, size_t size, int prot) {
     // Try to map a page near the hint so short branches can reach it.
-    size_t page_size = sysconf(_SC_PAGESIZE);
+    size_t page_size = (size_t)page_size_cached();
     uintptr_t aligned_addr = (uintptr_t) hint & ~(page_size - 1);
-    size_t aligned_size = (((uintptr_t)hint + size + page_size - 1) &
-        ~(page_size - 1)) - aligned_addr;
+    size_t aligned_size = (size + page_size - 1) & ~(page_size - 1);
 
     void *tried[8];
     int ntried = 0;
@@ -191,8 +267,10 @@ GPWNAPI void *mmap_near(void *hint, size_t size, int prot) {
         uintptr_t slot = (uintptr_t)unmapped & ~(page_size - 1);
         tried[ntried++] = (void *)slot;
         void *p = mmap_slot(slot, aligned_size, prot, &noreplace_ok);
-        if (p != MAP_FAILED)
+        if (p != MAP_FAILED) {
+            proc_maps_note((uintptr_t)p, aligned_size, prot);
             return p;
+        }
         if (!noreplace_ok)
             break;
 
@@ -204,10 +282,14 @@ GPWNAPI void *mmap_near(void *hint, size_t size, int prot) {
             uintptr_t nearby = (uintptr_t)unmapped & ~(page_size - 1);
             void *p = mmap((void *)nearby, aligned_size, prot,
                 MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0);
-            if (p != MAP_FAILED)
+            if (p != MAP_FAILED) {
+                proc_maps_note((uintptr_t)p, aligned_size, prot);
                 return p;
+            }
         }
     }
-    // a far page still works for an absolute jump a near one is only needed for short branches.
-    return mmap(NULL, aligned_size, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *p = mmap(NULL, aligned_size, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p != MAP_FAILED)
+        proc_maps_note((uintptr_t)p, aligned_size, prot);
+    return p;
 }

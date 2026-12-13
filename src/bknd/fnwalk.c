@@ -429,6 +429,63 @@ GPWNAPI void *fn_find_u32_mask(const void *fn, size_t fn_len,
     return NULL;
 }
 
+GPWNAPI void *fn_find_imm(const void *fn, size_t fn_len, gpwn_isa isa,
+    int rd, uint64_t imm) {
+    const uint8_t *p;
+    size_t off = 0;
+
+    if (!fn || !fn_len)
+        return NULL;
+    isa = isa_norm(isa);
+    p = (const uint8_t *)code_addr(fn, isa);
+
+    while (off < fn_len) {
+        gpwn_imm_load il;
+        size_t step = 1;
+
+        memset(&il, 0, sizeof(il));
+        if (insn_imm_load(p + off, fn_len - off, isa, &il) && il.len) {
+            if (!il.partial
+                && (rd < 0 || (int)il.rd == rd)
+                && il.imm == imm)
+                return (void *)(p + off);
+            step = il.len;
+        } else {
+            switch (isa) {
+            case GPWN_ISA_AARCH64:
+            case GPWN_ISA_ARM:
+                step = (fn_len - off >= 4) ? 4 : 1;
+                break;
+            case GPWN_ISA_THUMB: {
+                uint16_t hw;
+                if (fn_len - off < 2)
+                    return NULL;
+                memcpy(&hw, p + off, 2);
+                step = thumb_len(hw);
+                if (!step)
+                    step = 2;
+                break;
+            }
+            case GPWN_ISA_X86:
+            case GPWN_ISA_X64: {
+                gpwn_x86_insn insn;
+                memset(&insn, 0, sizeof(insn));
+                if (x86_decode(p + off, fn_len - off,
+                        isa == GPWN_ISA_X64, &insn) && insn.len)
+                    step = insn.len;
+                break;
+            }
+            default:
+                break;
+            }
+        }
+        if (!step || off + step > fn_len)
+            break;
+        off += step;
+    }
+    return NULL;
+}
+
 GPWNAPI size_t fn_call_cluster(const void *fn, size_t fn_len, gpwn_isa isa,
     uintptr_t *callees, size_t max) {
     if (!fn || !callees || !max)
@@ -708,7 +765,7 @@ static int pred_ok(void *callee, gpwn_isa isa, const gpwn_fn_pred *pred) {
         return 0;
     callee = (void *)code_addr(callee, isa);
     int need_span = pred->size_min || pred->size_max || pred->umask
-        || pred->must_ref
+        || pred->must_ref || pred->match_imm
         || (pred->pat && pred->plen && !pred->pat_entry && !pred->pat_off);
     size_t len = 0;
     if (need_span) {
@@ -731,6 +788,10 @@ static int pred_ok(void *callee, gpwn_isa isa, const gpwn_fn_pred *pred) {
     }
     if (pred->umask) {
         if (!fn_find_u32_mask(callee, len, pred->u32, pred->umask))
+            return 0;
+    }
+    if (pred->match_imm) {
+        if (!fn_find_imm(callee, len, isa, pred->rd, pred->imm))
             return 0;
     }
     if (pred->pat && pred->plen) {

@@ -410,6 +410,28 @@ static int apply_rule(const gpwn_derive_ctx *ctx, gpwn_isa isa,
         }
         return set_slot(slots, nslots, r->out, (uintptr_t)hit, rep);
     }
+    case GPWN_DRV_FIND_IMM: {
+        if (!r->out || !r->in)
+            goto bad_rule;
+        gpwn_slot *in = slot_find(slots, nslots, r->in);
+        if (!in || !in->addr) {
+            if (req) {
+                report_fail(rep, ri, r->in, "empty in", 0);
+                return 0;
+            }
+            return 1;
+        }
+        size_t flen = rule_flen((void *)in->addr, span, isa);
+        void *hit = fn_find_imm((void *)in->addr, flen, isa, r->rd, r->imm);
+        if (!hit) {
+            if (req) {
+                report_fail(rep, ri, r->out, "find_imm miss", 0);
+                return 0;
+            }
+            return 1;
+        }
+        return set_slot(slots, nslots, r->out, (uintptr_t)hit, rep);
+    }
     case GPWN_DRV_FIND_BYTES: {
         if (!r->out || !r->in || !r->pat || !r->plen)
             goto bad_rule;
@@ -576,6 +598,9 @@ static int apply_rule(const gpwn_derive_ctx *ctx, gpwn_isa isa,
         pred.pat_off = r->pat_off;
         pred.u32 = r->u32;
         pred.umask = r->mask;
+        pred.match_imm = r->match_imm;
+        pred.rd = r->rd;
+        pred.imm = r->imm;
         if (r->str && ctx->lib) {
             int sf = r->str_flags ? r->str_flags : (GPWN_STR_NUL | GPWN_STR_RODATA);
             void *s = find_str(ctx->lib, r->str, sf);
@@ -692,6 +717,9 @@ static int apply_rule(const gpwn_derive_ctx *ctx, gpwn_isa isa,
         pred.bmask = r->bmask;
         pred.pat_entry = (r->flags & GPWN_DRV_F_ENTRY) ? 1 : 0;
         pred.pat_off = r->pat_off;
+        pred.match_imm = r->match_imm;
+        pred.rd = r->rd;
+        pred.imm = r->imm;
         if (r->str) {
             gpwn_slot *must = slot_find(slots, nslots, r->str);
             if (must && must->addr)
@@ -754,6 +782,9 @@ static int apply_rule(const gpwn_derive_ctx *ctx, gpwn_isa isa,
         pred.umask = r->mask;
         pred.pat_entry = (r->flags & GPWN_DRV_F_ENTRY) ? 1 : 0;
         pred.pat_off = r->pat_off;
+        pred.match_imm = r->match_imm;
+        pred.rd = r->rd;
+        pred.imm = r->imm;
         uintptr_t hit = uniq
             ? vt_pick_unique(in->addr, &pred, ctx->lib, isa)
             : vt_pick(in->addr, &pred, r->nth, ctx->lib, isa);

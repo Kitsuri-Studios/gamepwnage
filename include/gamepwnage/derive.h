@@ -53,6 +53,7 @@ enum {
     GPWN_DRV_STR_WITH,     /* one string is not enough, both must share a fn */
     GPWN_DRV_VT_PICK,      /* slot index is not stable, match the method instead */
     GPWN_DRV_BL_CALLER,    /* start from the callee when the caller name is unknown */
+    GPWN_DRV_FIND_IMM,     /* value into gpr, encoding may change */
 };
 
 #define GPWN_DRV_F_REQ    (1u << 0)
@@ -84,6 +85,9 @@ typedef struct {
     const char *str2;
     const void *bmask;
     size_t      pat_off;
+    int         match_imm; /* pred filter by materialize, not raw bits */
+    int         rd;        /* -1 = any gpr */
+    uint64_t    imm;
 } gpwn_derive_rule;
 
 typedef struct {

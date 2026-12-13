@@ -35,6 +35,11 @@ GPWNAPI int x86_decode(const uint8_t *p, size_t max_len, int is_64,
 GPWNAPI uintptr_t x86_rel_target(uintptr_t pc, size_t insn_len, int32_t rel);
 GPWNAPI uintptr_t x86_rip_target(uintptr_t pc, size_t insn_len, int32_t disp);
 
+GPWNAPI int x86_imm_load(const uint8_t *p, size_t max_len, int is_64,
+    gpwn_imm_load *out);
+GPWNAPI size_t x86_enc_mov_imm(uint8_t *out, size_t max, int is_64,
+    unsigned rd, uint64_t imm);
+
 #ifdef __cplusplus
 }
 #endif

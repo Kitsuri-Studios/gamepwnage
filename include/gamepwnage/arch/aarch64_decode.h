@@ -43,6 +43,19 @@ GPWNAPI uintptr_t a64_ldr_lit_target(uint32_t i, uintptr_t pc);
 GPWNAPI unsigned a64_add_imm12(uint32_t i);
 GPWNAPI unsigned a64_ldr_uoff_imm12(uint32_t i);
 
+GPWNAPI int a64_is_movz(uint32_t i);
+GPWNAPI int a64_is_movn(uint32_t i);
+GPWNAPI int a64_is_movk(uint32_t i);
+GPWNAPI int a64_is_orr_imm(uint32_t i);
+GPWNAPI int a64_is_add_imm_zr(uint32_t i);
+
+GPWNAPI uint32_t a64_enc_movz(unsigned rd, unsigned imm16, unsigned hw, int is64);
+GPWNAPI uint32_t a64_enc_movn(unsigned rd, unsigned imm16, unsigned hw, int is64);
+
+/* fills out when insn materializes a const */
+GPWNAPI int a64_imm_load(uint32_t i, uintptr_t pc, gpwn_imm_load *out);
+GPWNAPI size_t a64_enc_mov_imm(uint32_t *out, unsigned rd, uint64_t imm, int is64);
+
 #ifdef __cplusplus
 }
 #endif

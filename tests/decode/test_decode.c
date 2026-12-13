@@ -118,6 +118,48 @@ static int test_x86_prologue(void)
 	return 0;
 }
 
+static int test_a64_imm_load(void)
+{
+	uint32_t movz;
+	uint32_t enc;
+	gpwn_imm_load il;
+	gpwn_imm_load via;
+
+	TEST_REQUIRE(a64_enc_mov_imm(&movz, 1, 50, 0) == 4, "a64 enc movz w");
+	TEST_REQUIRE(movz == 0x52800641u, "a64 movz w1#50 word");
+	TEST_REQUIRE(a64_imm_load(movz, 0, &il)
+		&& !il.partial && il.rd == 1 && il.imm == 50, "a64 movz decode");
+	TEST_REQUIRE(insn_imm_load(&movz, 4, GPWN_ISA_AARCH64, &via)
+		&& via.imm == 50 && via.rd == 1, "a64 insn_imm_load");
+	TEST_REQUIRE(enc_mov_imm(&enc, 4, GPWN_ISA_AARCH64, 1, 50) == 4
+		&& enc == movz, "a64 enc_mov_imm");
+	return 0;
+}
+
+static int test_a32_imm_load(void)
+{
+	uint32_t mov;
+	gpwn_imm_load il;
+
+	TEST_REQUIRE(a32_enc_mov_imm(&mov, 1, 50) == 4, "a32 enc mov");
+	TEST_REQUIRE(a32_imm_load(mov, 0, &il)
+		&& il.rd == 1 && il.imm == 50, "a32 mov decode");
+	return 0;
+}
+
+static int test_x86_imm_load(void)
+{
+	uint8_t buf[16];
+	size_t n;
+	gpwn_imm_load il;
+
+	n = x86_enc_mov_imm(buf, sizeof(buf), 1, 1, 50);
+	TEST_REQUIRE(n >= 5, "x64 enc mov");
+	TEST_REQUIRE(x86_imm_load(buf, n, 1, &il)
+		&& il.rd == 1 && il.imm == 50, "x64 mov decode");
+	return 0;
+}
+
 TEST_MAIN("decode",
 	TEST_CASE(test_isa_host),
 	TEST_CASE(test_a64_bl_adr),
@@ -125,4 +167,7 @@ TEST_MAIN("decode",
 	TEST_CASE(test_a32_bl),
 	TEST_CASE(test_x86_call),
 	TEST_CASE(test_x86_vex),
-	TEST_CASE(test_x86_prologue))
+	TEST_CASE(test_x86_prologue),
+	TEST_CASE(test_a64_imm_load),
+	TEST_CASE(test_a32_imm_load),
+	TEST_CASE(test_x86_imm_load))

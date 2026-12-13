@@ -311,3 +311,145 @@ GPWNAPI int x86_decode(const uint8_t *p, size_t max_len, int is_64,
     out->len = off;
     return off > 0;
 }
+
+static uint64_t x86_read_imm(const uint8_t *p, size_t n) {
+    uint64_t v = 0;
+    size_t i;
+    for (i = 0; i < n; i++)
+        v |= (uint64_t)p[i] << (8u * (unsigned)i);
+    return v;
+}
+
+GPWNAPI int x86_imm_load(const uint8_t *p, size_t max_len, int is_64,
+    gpwn_imm_load *out) {
+    size_t off = 0;
+    int rex_w = 0;
+    int rex_b = 0;
+    int opsize = 0; /* 1 = 16-bit */
+    uint8_t op;
+    unsigned rd;
+    size_t imm_n;
+
+    if (!p || !out || max_len == 0)
+        return 0;
+    out->partial = 0;
+
+    while (off < max_len) {
+        uint8_t b = p[off];
+        if (b == 0x66) {
+            opsize = 1;
+            off++;
+            continue;
+        }
+        if (b == 0x67 || b == 0xf2 || b == 0xf3) {
+            off++;
+            continue;
+        }
+        if (is_64 && (b & 0xf0) == 0x40) {
+            rex_w = (b >> 3) & 1;
+            rex_b = b & 1;
+            off++;
+            continue;
+        }
+        break;
+    }
+    if (off >= max_len)
+        return 0;
+    op = p[off++];
+
+    /* mov r8, ib */
+    if (op >= 0xb0 && op <= 0xb7) {
+        if (off + 1 > max_len)
+            return 0;
+        rd = (op - 0xb0) | (rex_b << 3);
+        out->rd = rd;
+        out->imm = p[off];
+        out->len = off + 1;
+        return 1;
+    }
+    /* mov r16/32/64, iz */
+    if (op >= 0xb8 && op <= 0xbf) {
+        rd = (op - 0xb8) | (rex_b << 3);
+        if (rex_w)
+            imm_n = 8;
+        else if (opsize)
+            imm_n = 2;
+        else
+            imm_n = 4;
+        if (off + imm_n > max_len)
+            return 0;
+        out->rd = rd;
+        out->imm = x86_read_imm(p + off, imm_n);
+        if (!rex_w && !opsize)
+            out->imm &= 0xffffffffull;
+        else if (opsize)
+            out->imm &= 0xffffull;
+        out->len = off + imm_n;
+        return 1;
+    }
+    /* mov r/m, imm c7 /0 with mod=11 */
+    if (op == 0xc7) {
+        uint8_t modrm;
+        unsigned mod;
+        unsigned reg;
+        unsigned rm;
+        if (off >= max_len)
+            return 0;
+        modrm = p[off++];
+        mod = modrm >> 6;
+        reg = (modrm >> 3) & 7;
+        rm = modrm & 7;
+        if (reg != 0 || mod != 3)
+            return 0;
+        rd = rm | (rex_b << 3);
+        imm_n = opsize ? 2 : 4;
+        if (off + imm_n > max_len)
+            return 0;
+        out->rd = rd;
+        out->imm = x86_read_imm(p + off, imm_n);
+        if (rex_w)
+            out->imm = (uint64_t)(int64_t)(int32_t)(uint32_t)out->imm;
+        else if (opsize)
+            out->imm &= 0xffffull;
+        else
+            out->imm &= 0xffffffffull;
+        out->len = off + imm_n;
+        return 1;
+    }
+    return 0;
+}
+
+GPWNAPI size_t x86_enc_mov_imm(uint8_t *out, size_t max, int is_64,
+    unsigned rd, uint64_t imm) {
+    size_t n = 0;
+    unsigned low = rd & 7u;
+    size_t i;
+
+    if (!out)
+        return 0;
+    /* b8+rd: common for small materialize sites we hunt */
+    if (is_64 && imm > 0xffffffffull) {
+        if (max < 10)
+            return 0;
+        out[n++] = (uint8_t)(0x48 | ((rd >= 8) ? 1u : 0u));
+        out[n++] = (uint8_t)(0xb8 + low);
+        for (i = 0; i < 8; i++)
+            out[n++] = (uint8_t)(imm >> (8u * (unsigned)i));
+        return n;
+    }
+    if (rd >= 8) {
+        if (max < 6)
+            return 0;
+        out[n++] = 0x41;
+        out[n++] = (uint8_t)(0xb8 + low);
+        for (i = 0; i < 4; i++)
+            out[n++] = (uint8_t)(imm >> (8u * (unsigned)i));
+        return n;
+    }
+    if (max < 5)
+        return 0;
+    out[n++] = (uint8_t)(0xb8 + low);
+    for (i = 0; i < 4; i++)
+        out[n++] = (uint8_t)(imm >> (8u * (unsigned)i));
+    return n;
+}

@@ -354,6 +354,10 @@ static int hunt_one(CfLib *L)
 			{ "masked", 0, GPWN_SLOT_REQ },
 			{ "dref", 0, 0 },
 		};
+		gpwn_slot islots[] = {
+			{ "u32fn", (uintptr_t)a->u32fn, GPWN_SLOT_HAND | GPWN_SLOT_HIT },
+			{ "imm", 0, 0 },
+		};
 		gpwn_derive_rule rules[] = {
 			GPWN_RULE(.op = GPWN_DRV_FIND_U32, .flags = GPWN_DRV_F_REQ,
 				.out = "u32", .in = "u32fn", .u32 = imm,
@@ -366,6 +370,8 @@ static int hunt_one(CfLib *L)
 				.plen = RAID_MARK_LEN, .max_fwd = 0x40, .bmask = mask),
 			GPWN_RULE(.op = GPWN_DRV_DATA_REF, .out = "dref", .in = "mid",
 				.nth = 0, .max_fwd = 0x400),
+			GPWN_RULE(.op = GPWN_DRV_FIND_IMM, .out = "imm", .in = "u32fn",
+				.max_fwd = 0x200, .rd = -1, .imm = (uint64_t)imm),
 		};
 
 		std::memset(&rep, 0, sizeof(rep));
@@ -389,6 +395,12 @@ static int hunt_one(CfLib *L)
 					L->tag);
 				g_soft_skip++;
 			}
+		}
+		/* big imm may be movz+movk, FIND_IMM wants one full materialize */
+		std::memset(&rep, 0, sizeof(rep));
+		if (run_rules(lib, islots, 2, rules + 4, 1, &rep) || !islots[1].addr) {
+			std::fprintf(stderr, "soft skip FIND_IMM on %s\n", L->tag);
+			g_soft_skip++;
 		}
 	}
 

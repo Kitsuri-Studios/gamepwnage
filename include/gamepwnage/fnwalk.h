@@ -47,6 +47,9 @@ typedef struct {
     size_t scan_max;
     int pat_entry;
     size_t pat_off;
+    int match_imm;         /* filter by materialize, not raw bits */
+    int rd;                /* -1 = any gpr */
+    uint64_t imm;
 } gpwn_fn_pred;
 
 GPWNAPI int fn_match(const void *fn, gpwn_isa isa, const gpwn_fn_pred *pred);
@@ -64,6 +67,10 @@ GPWNAPI void *fn_find_mask(const void *fn, size_t fn_len,
     const void *pat, const void *mask, size_t plen);
 GPWNAPI void *fn_find_u32_mask(const void *fn, size_t fn_len,
     uint32_t value, uint32_t mask);
+
+/* hunt by loaded value so encoding churn does not break the site */
+GPWNAPI void *fn_find_imm(const void *fn, size_t fn_len, gpwn_isa isa,
+    int rd, uint64_t imm);
 
 GPWNAPI size_t fn_data_refs(const void *fn, size_t fn_len, gpwn_isa isa,
     gpwn_xref *out, size_t max);
@@ -172,6 +179,11 @@ inline void *fn_find_mask(const void *fn, size_t fn_len,
 inline void *fn_find_u32_mask(const void *fn, size_t fn_len,
     uint32_t value, uint32_t mask) {
     return ::fn_find_u32_mask(fn, fn_len, value, mask);
+}
+
+inline void *fn_find_imm(const void *fn, size_t fn_len, int rd, uint64_t imm,
+    gpwn_isa isa = GPWN_ISA_HOST) {
+    return ::fn_find_imm(fn, fn_len, isa, rd, imm);
 }
 
 inline size_t fn_data_refs(const void *fn, size_t fn_len, gpwn_xref *out, size_t max,

@@ -228,6 +228,23 @@ under
 .BR mask .
 Immediate encodings vary.
 A mask lets the stable bits identify the site.
+Prefer this when you only know raw bits or when the constant may sit
+in memory rather than in a GPR load.
+.TP
+.B GPWN_DRV_FIND_IMM
+Scan forward from
+.B in
+for an instruction that materializes
+.B imm
+into a GPR.
+.B rd
+selects the destination
+.RB ( -1
+means any).
+Use this when the constant is what you care about and the encoding can
+change across ISAs or compilers (movz versus movn versus literal pool).
+Partial half-updates such as movk are skipped until a full value is
+visible.
 .TP
 .B GPWN_DRV_FIND_BYTES
 Scan for an exact byte pattern in the function body when instruction
@@ -280,8 +297,8 @@ Among callees of
 .BR in ,
 keep those that match the predicate fields on the rule and take
 .BR nth .
-Use this when call order is unstable but callee shape, size, or a
-required data reference is stable.
+Use this when call order is unstable but callee shape, size, a required
+data reference, or a materialized immediate is stable.
 .TP
 .B GPWN_DRV_STR_WITH
 Find a function that references both
@@ -305,6 +322,39 @@ and recover a caller that also satisfies the optional constraints on
 the rule.
 Use this when the callee is easier to plant or recognize than the
 caller name.
+.SS Predicate fields
+.BR BL_WHERE ,
+.BR BL_CALLER ,
+and
+.B VT_PICK
+reuse the same shape filters.
+Set only the fields that tighten the match.
+.TP
+.BR size_min " / " size_max
+Keep callees whose spanned body length falls in range.
+.TP
+.BR u32 " / " mask
+Require a raw 32-bit hit inside the callee
+.RB ( FIND_U32
+style).
+.TP
+.BR pat " / " plen " / " bmask " / " pat_off " / " GPWN_DRV_F_ENTRY
+Require a byte pattern at entry or at a fixed offset.
+.TP
+.B str
+Require a data reference to that string from the callee.
+.TP
+.BR match_imm " / " rd " / " imm
+Require a decoded GPR immediate load of
+.B imm
+into
+.B rd
+.RB ( -1
+any).
+Prefer this over
+.BR u32 / mask
+when the constant is an option id, packet id, or similar and the
+encoding is not stable across rebuilds.
 .SS Report
 .B gpwn_derive_report
 records whether the run succeeded, how many slots were filled or

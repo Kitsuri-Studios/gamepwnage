@@ -74,17 +74,30 @@ Each op names the recovery step. Fields that an op does not use should stay zero
 | `GPWN_DRV_NEXT_FN` | Find the next prologue after `in`. Neighboring functions are found by shape, not by a fixed size, because padding and inlining change the gap. |
 | `GPWN_DRV_NEXT_TERM` | Find the first return or unconditional exit after `in` that is not also a branch target inside the same function. A mid-function return that something jumps over is not the end of the body. |
 | `GPWN_DRV_NANO` | Treat `in` as a short stub and store its single jump or call target. Compilers emit tiny thunks. The real leaf is often the target, not the stub address. |
-| `GPWN_DRV_FIND_U32` | Scan forward from `in` for a 32-bit value matching `u32` under `mask`. Immediate encodings vary. A mask lets the stable bits identify the site. |
+| `GPWN_DRV_FIND_U32` | Scan forward from `in` for a 32-bit value matching `u32` under `mask`. Immediate encodings vary. A mask lets the stable bits identify the site. Prefer this when you only know raw bits or when the constant may sit in memory rather than in a GPR load. |
+| `GPWN_DRV_FIND_IMM` | Scan forward from `in` for an instruction that materializes `imm` into a GPR. `rd` selects the destination (`-1` means any). Use this when the constant is what you care about and the encoding can change across ISAs or compilers (movz versus movn versus literal pool). Partial half-updates such as movk are skipped until a full value is visible. |
 | `GPWN_DRV_FIND_BYTES` | Scan for an exact byte pattern in the function body when instruction encoding is not stable enough for a decode-based search. |
 | `GPWN_DRV_FIND_MASK` | Like `FIND_BYTES` with `bmask` wildcards for bytes that change between builds. |
 | `GPWN_DRV_BYTE_PAT` | Parse a signature string in `str` and scan the module with the memscan helpers. Use this when the caller has an IDA-style pattern rather than a raw buffer. |
 | `GPWN_DRV_CALL_CLUSTER` | Collect unique callees from `in`. Duplicate calls to the same target count once so a cluster size stays meaningful when the compiler repeats a call. `outs` and `nouts` fill several slots, or `nth` picks one. |
 | `GPWN_DRV_DATA_REF` | Take the `nth` PC-relative data reference from `in`. This recovers loads of rodata, not calls. Architectures that address data through a base register rather than PC-relative loads may not see those sites here. |
 | `GPWN_DRV_ADR_BACK_N` | Walk backward from `in` for ADR-style PC-relative materializations and collect targets. On AArch64 and similar ISAs, the literal or ADR often sits before the use site. |
-| `GPWN_DRV_BL_WHERE` | Among callees of `in`, keep those that match the predicate fields on the rule and take `nth`. Use this when call order is unstable but callee shape, size, or a required data reference is stable. |
+| `GPWN_DRV_BL_WHERE` | Among callees of `in`, keep those that match the predicate fields on the rule and take `nth`. Use this when call order is unstable but callee shape, size, a required data reference, or a materialized immediate is stable. |
 | `GPWN_DRV_STR_WITH` | Find a function that references both `str` and `str2`. One string is often not unique. Requiring two needles in the same function tightens the match. |
 | `GPWN_DRV_VT_PICK` | From a method pointer or vtable seed in `in`, select a related virtual slot by index or predicate. Slot order can change across ABIs, so treating the seed as identity and picking a sibling is safer than hardcoding a fixed offset alone. |
 | `GPWN_DRV_BL_CALLER` | Start from a known callee in `in` and recover a caller that also satisfies the optional constraints on the rule. Use this when the callee is easier to plant or recognize than the caller name. |
+
+### Predicate fields
+
+`BL_WHERE`, `BL_CALLER`, and `VT_PICK` reuse the same shape filters. Set only the fields that tighten the match.
+
+| Field | Intent |
+| --- | --- |
+| `size_min` / `size_max` | Keep callees whose spanned body length falls in range. |
+| `u32` / `mask` | Require a raw 32-bit hit inside the callee (`FIND_U32` style). |
+| `pat` / `plen` / `bmask` / `pat_off` / `GPWN_DRV_F_ENTRY` | Require a byte pattern at entry or at a fixed offset. |
+| `str` | Require a data reference to that string from the callee. |
+| `match_imm` / `rd` / `imm` | Require a decoded GPR immediate load of `imm` into `rd` (`-1` any). Prefer this over `u32`/`mask` when the constant is an option id, packet id, or similar and the encoding is not stable across rebuilds. |
 
 ### Report
 

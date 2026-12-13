@@ -10,6 +10,7 @@
 #include "fnwalk.h"
 #include "xref.h"
 #include "proc.h"
+#include "arch/decode.h"
 #include "tester/suite.h"
 
 static void put_rel32(uint8_t *at, uintptr_t next, uintptr_t target)
@@ -426,10 +427,118 @@ static int check_many_functions(void)
 	return 0;
 }
 
+static int check_find_imm(void)
+{
+	uint8_t code[64];
+	size_t n;
+	gpwn_isa isa = isa_host();
+	gpwn_slot slots[] = {
+		{ "fn", (uintptr_t)code, GPWN_SLOT_HAND | GPWN_SLOT_HIT },
+		{ "site", 0, GPWN_SLOT_REQ },
+	};
+	gpwn_derive_rule rules[] = {
+		{
+			.op = GPWN_DRV_FIND_IMM,
+			.flags = GPWN_DRV_F_REQ,
+			.out = "site",
+			.in = "fn",
+			.rd = 1,
+			.imm = 50,
+			.max_fwd = sizeof(code),
+		},
+	};
+	gpwn_derive_ctx ctx;
+	gpwn_derive_report rep;
+	gpwn_imm_load il;
+
+	memset(code, 0xcc, sizeof(code));
+	n = enc_mov_imm(code, sizeof(code), isa, 1, 50);
+	TEST_REQUIRE(n != 0, "enc_mov_imm host");
+	TEST_REQUIRE(insn_imm_load(code, n, isa, &il)
+		&& il.imm == 50 && il.rd == 1 && !il.partial,
+		"insn_imm_load host");
+	TEST_REQUIRE(fn_find_imm(code, sizeof(code), isa, 1, 50) == code,
+		"fn_find_imm");
+	memset(&ctx, 0, sizeof(ctx));
+	memset(&rep, 0, sizeof(rep));
+	ctx.isa = isa;
+	ctx.fn_span = sizeof(code);
+	TEST_REQUIRE(!derive_run(&ctx, slots, 2, rules, 1, &rep),
+		"FIND_IMM derive");
+	TEST_REQUIRE(slots[1].addr == (uintptr_t)code, "FIND_IMM site");
+	return 0;
+}
+
+static int check_match_imm_where(void)
+{
+	uint8_t code[96];
+	uint8_t *callee = code + 48;
+	size_t n;
+	gpwn_isa isa;
+	gpwn_slot slots[] = {
+		{ "fn", (uintptr_t)code, GPWN_SLOT_HAND | GPWN_SLOT_HIT },
+		{ "hit", 0, GPWN_SLOT_REQ },
+	};
+	gpwn_derive_rule rules[] = {
+		{
+			.op = GPWN_DRV_BL_WHERE,
+			.flags = GPWN_DRV_F_REQ,
+			.out = "hit",
+			.in = "fn",
+			.match_imm = 1,
+			.rd = 1,
+			.imm = 50,
+			.max_fwd = sizeof(code),
+			.size_min = 1,
+		},
+	};
+	gpwn_derive_ctx ctx;
+	gpwn_derive_report rep;
+
+#if defined(__x86_64__) || defined(_M_X64)
+	isa = GPWN_ISA_X64;
+	memset(code, 0x90, sizeof(code));
+	code[0] = 0x55;
+	code[1] = 0x48;
+	code[2] = 0x89;
+	code[3] = 0xe5;
+	code[4] = 0xe8;
+	put_rel32(code + 5, (uintptr_t)code + 9, (uintptr_t)callee);
+	code[9] = 0xc3;
+	callee[0] = 0x55;
+	callee[1] = 0x48;
+	callee[2] = 0x89;
+	callee[3] = 0xe5;
+	n = enc_mov_imm(callee + 4, 32, isa, 1, 50);
+	TEST_REQUIRE(n != 0, "callee enc");
+	callee[4 + n] = 0xc3;
+#else
+	(void)n;
+	(void)callee;
+	(void)rules;
+	(void)slots;
+	(void)ctx;
+	(void)rep;
+	(void)isa;
+	fprintf(stderr, "soft skip match_imm_where non-x64\n");
+	return 0;
+#endif
+	memset(&ctx, 0, sizeof(ctx));
+	memset(&rep, 0, sizeof(rep));
+	ctx.isa = isa;
+	ctx.fn_span = sizeof(code);
+	TEST_REQUIRE(!derive_run(&ctx, slots, 2, rules, 1, &rep),
+		"BL_WHERE match_imm");
+	TEST_REQUIRE(slots[1].addr == (uintptr_t)callee, "match_imm callee");
+	return 0;
+}
+
 TEST_MAIN("derive_extra",
 	TEST_CASE(check_bl_where_span),
 	TEST_CASE(check_data_ref_span),
 	TEST_CASE(check_cluster_partial),
 	TEST_CASE(check_cluster_short_req),
 	TEST_CASE(check_multi_flag),
-	TEST_CASE(check_many_functions))
+	TEST_CASE(check_many_functions),
+	TEST_CASE(check_find_imm),
+	TEST_CASE(check_match_imm_where))

@@ -38,6 +38,21 @@ static inline uint32_t bits32(uint32_t v, int lo, int hi) {
 
 GPWNAPI gpwn_isa isa_host(void);
 
+/* decoded materialize: hunt the value, not the opcode bits */
+typedef struct {
+    unsigned rd;
+    uint64_t imm;
+    size_t   len;
+    int      partial; /* incomplete half, skip for full-value hunt */
+} gpwn_imm_load;
+
+GPWNAPI int insn_imm_load(const void *code, size_t max, gpwn_isa isa,
+    gpwn_imm_load *out);
+
+/* single-insn encode for plant/tests */
+GPWNAPI size_t enc_mov_imm(void *out, size_t max, gpwn_isa isa,
+    unsigned rd, uint64_t imm);
+
 #ifdef __cplusplus
 }
 #endif

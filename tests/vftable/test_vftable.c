@@ -25,6 +25,24 @@ static int test_guards(void)
 		&& !get_vftable_ptr("nope-lib-xyz", "Nope"), "vft junk passed");
 	TEST_REQUIRE(!hook_vft(0, 0, (void *)fake_vfn)
 		&& !hook_vft((void **)real_vfn, 0, 0), "hook_vft junk passed");
+	TEST_REQUIRE(!vt_of(0), "vt_of null");
+	return 0;
+}
+
+static int test_vt_of(void)
+{
+	void *slots[2];
+	struct {
+		void **vt;
+		int pad;
+	} obj;
+
+	slots[0] = (void *)real_vfn;
+	slots[1] = (void *)fake_vfn;
+	obj.vt = slots;
+	obj.pad = 0;
+	TEST_REQUIRE(vt_of(&obj) == slots, "vt_of");
+	TEST_REQUIRE(vt_of(&obj)[0] == (void *)real_vfn, "vt_of slot0");
 	return 0;
 }
 
@@ -79,6 +97,7 @@ static int test_vt_find(void)
 
 TEST_MAIN("vftable",
 	TEST_CASE(test_guards),
+	TEST_CASE(test_vt_of),
 	TEST_CASE(test_slot_swap),
 	TEST_CASE(test_is_code),
 	TEST_CASE(test_vt_find))

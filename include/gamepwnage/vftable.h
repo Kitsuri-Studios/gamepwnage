@@ -23,6 +23,13 @@ extern "C" {
 GPWNAPI void **get_vftable_ptr(const char *libname, const char *classname);
 GPWNAPI void *hook_vft(void **vftable, size_t idx, void *newfunc);
 
+/* obj* -> vt* without the void*** cast soup */
+static inline void **vt_of(const void *obj) {
+    if (!obj)
+        return NULL;
+    return *(void ***)(uintptr_t)obj;
+}
+
 typedef struct {
     uintptr_t head;   /* first fn gpwn_slot */
     uintptr_t slot0;  /* addr of head */
@@ -46,6 +53,20 @@ GPWNAPI uintptr_t vt_pick_unique(uintptr_t fn, const gpwn_fn_pred *pred,
 
 
 namespace gpwn {
+
+inline void **vt_of(const void *obj) {
+    return ::vt_of(obj);
+}
+
+template <typename T>
+inline T &member_at(void *obj, size_t off) {
+    return *reinterpret_cast<T *>(reinterpret_cast<uintptr_t>(obj) + off);
+}
+
+template <typename T>
+inline const T &member_at(const void *obj, size_t off) {
+    return *reinterpret_cast<const T *>(reinterpret_cast<uintptr_t>(obj) + off);
+}
 
 inline int vt_find(uintptr_t fn, const char *lib, gpwn_vt *out, size_t max,
     size_t *nout = nullptr) {

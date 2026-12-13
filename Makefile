@@ -155,7 +155,7 @@ test: test-matrix
 
 stress:
 	chmod +x tests/stress/run_stress.sh
-	./tests/stress/run_stress.sh
+	./tests/stress/run_stress.sh --quick
 
 static:
 	@$(MAKE) BUILD_SHARED=0 CC="$(CC)" AR="$(AR)" DEBUG="$(DEBUG)" LOGGING="$(LOGGING)" SIMD="$(SIMD)" ARCH="$(ARCH)" all

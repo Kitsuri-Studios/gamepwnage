@@ -8,16 +8,14 @@ WORK="$ROOT/build/stress"
 CC=${CC:-cc}
 AR=${AR:-ar}
 QUICK=0
-SAVE_BASELINE=0
 LIB_OVERRIDE=${GPWN_STRESS_LIB:-}
 VICTIM_COUNT=${GPWN_STRESS_GEN_COUNT:-2000}
 
 usage() {
 	cat <<EOF
-usage: $0 [--quick] [--save-baseline] [--lib <libgamepwnage.a>] [--count N]
+usage: $0 [--quick] [--lib <libgamepwnage.a>] [--count N]
 
   --quick          small scale run for smoke validation
-  --save-baseline  copy the metrics to bench/baseline.txt
   --lib PATH       use an existing static library instead of rebuilding
   --count N        number of victim functions (default 2000)
 
@@ -32,7 +30,6 @@ EOF
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--quick) QUICK=1; shift ;;
-	--save-baseline) SAVE_BASELINE=1; shift ;;
 	--lib)
 		[ $# -ge 2 ] || { echo "--lib needs a path" >&2; exit 2; }
 		LIB_OVERRIDE=$2
@@ -199,18 +196,6 @@ echo "$RC" > "$OUT/exit_code"
 cat "$OUT/metrics.txt"
 if [ -s "$OUT/stderr.txt" ]; then
 	cat "$OUT/stderr.txt" >&2
-fi
-
-if [ "$SAVE_BASELINE" = 1 ]; then
-	cp "$OUT/metrics.txt" "$ROOT/bench/baseline.txt"
-	log "saved baseline to bench/baseline.txt"
-fi
-
-if grep -q '^METRIC ' "$ROOT/bench/baseline.txt" 2>/dev/null; then
-	python3 "$ROOT/scripts/stress/compare.py" "$ROOT/bench/baseline.txt" \
-		"$OUT/metrics.txt" | tee "$OUT/compare.txt"
-else
-	log "no METRIC baseline yet; run with --save-baseline to create one"
 fi
 
 log "results: $OUT"

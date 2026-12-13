@@ -20,4 +20,4 @@ Testing/
 *.core
 
 # stress artifacts
-/bench/results/
+/bench/

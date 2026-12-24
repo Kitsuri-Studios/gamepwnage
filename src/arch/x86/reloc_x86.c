@@ -42,7 +42,6 @@ static int x86_is_pop_reg(uint8_t b, int *out_reg)
 GPWNAPI size_t x86d_decode(const uint8_t *code, size_t max_len,
 	int is_64bit, gpwn_x86d *d)
 {
-	// decode one insn enough to know length and relocatable fields
 	gpwn_x86d tmp;
 	if (!d)
 		d = &tmp;
@@ -63,7 +62,6 @@ GPWNAPI size_t x86d_decode(const uint8_t *code, size_t max_len,
 	int has_66 = 0, has_67 = 0;
 	int rex_w = 0;
 
-	// consume prefixes before the real opcode byte
 	while (offset < max_len) {
 		byte = code[offset];
 
@@ -92,7 +90,6 @@ GPWNAPI size_t x86d_decode(const uint8_t *code, size_t max_len,
 	byte = code[offset++];
 	uint8_t opcode = byte;
 
-	// detect 0F / 0F 38 / 0F 3A multi byte opcode escapes
 	int two_byte = 0;
 	int three_byte = 0;
 	if (byte == 0x0F) {
@@ -115,7 +112,7 @@ GPWNAPI size_t x86d_decode(const uint8_t *code, size_t max_len,
 
 	int has_modrm = 0;
 	int imm_size = 0;
-	int addr16 = (!is_64bit && has_67) || (is_64bit && has_67);
+	int addr16 = has_67;
 
 	if (three_byte) {
 		has_modrm = 1;
@@ -145,7 +142,7 @@ GPWNAPI size_t x86d_decode(const uint8_t *code, size_t max_len,
 			imm_size = 1;
 		}
 	} else {
-		if ((opcode >= 0x00 && opcode <= 0x03) || (opcode >= 0x08 && opcode <= 0x0B) ||
+		if (opcode <= 0x03 || (opcode >= 0x08 && opcode <= 0x0B) ||
 			(opcode >= 0x10 && opcode <= 0x13) || (opcode >= 0x18 && opcode <= 0x1B) ||
 			(opcode >= 0x20 && opcode <= 0x23) || (opcode >= 0x28 && opcode <= 0x2B) ||
 			(opcode >= 0x30 && opcode <= 0x33) || (opcode >= 0x38 && opcode <= 0x3B) ||
@@ -153,7 +150,7 @@ GPWNAPI size_t x86d_decode(const uint8_t *code, size_t max_len,
 			(opcode >= 0xC0 && opcode <= 0xC1) || (opcode >= 0xC4 && opcode <= 0xC7) ||
 			(opcode >= 0xD0 && opcode <= 0xD3) || (opcode >= 0xD8 && opcode <= 0xDF) ||
 			(opcode >= 0xF6 && opcode <= 0xF7) ||
-			(opcode >= 0xFE && opcode <= 0xFF) || opcode == 0x69 || opcode == 0x6B) {
+			opcode >= 0xFE || opcode == 0x69 || opcode == 0x6B) {
 			has_modrm = 1;
 		}
 
@@ -345,7 +342,6 @@ static int x86_try_gotpc_call(uint8_t *o, const uint8_t *s, size_t off,
 GPWNAPI bool x86_reloc(void *out, uintptr_t dst_addr,
 	const void *src, uintptr_t src_addr, size_t len, int is_64bit)
 {
-	// copy stolen bytes and fix PC rel branches and RIP rel loads
 	if (!out || !src || !len)
 		return false;
 	memcpy(out, src, len);

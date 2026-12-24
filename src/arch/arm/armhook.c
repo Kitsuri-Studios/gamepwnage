@@ -29,7 +29,6 @@
 static int arm_make_writable(uintptr_t addr, size_t len, uintptr_t *aligned_out,
     size_t *aligned_size_out, int *old_prot_out)
 {
-    // align the range and make it writable when needed
     size_t page_size = sysconf(_SC_PAGESIZE);
     uintptr_t aligned_addr = addr & ~(page_size - 1);
     size_t aligned_size = ((addr + len + page_size - 1) & ~(page_size - 1)) - aligned_addr;
@@ -76,7 +75,6 @@ GPWNAPI uintptr_t arm32_detour(uintptr_t addr, uintptr_t branchaddr, size_t len)
             (void *)addr);
         return 0;
     }
-    // write absolute branch and NOP leftover stolen bytes
     ((uint32_t *)addr)[0] = ldr_pc;
     ((uint32_t *)addr)[1] = (uint32_t)branchaddr;
     if (len > 8) {

@@ -35,7 +35,6 @@ GPWNAPI uintptr_t arm64_detour(uintptr_t addr, uintptr_t branchaddr, size_t len)
         GPWN_LOG("arm64_detour() failed: invalid length specified.\n");
         return 0;
     }
-    // align to page boundaries before changing memory protection
     size_t page_size = sysconf(_SC_PAGESIZE);
     uintptr_t aligned_addr = addr & ~(page_size - 1);
     size_t aligned_size = ((addr + len + page_size - 1) & ~(page_size - 1)) - aligned_addr;
@@ -46,7 +45,6 @@ GPWNAPI uintptr_t arm64_detour(uintptr_t addr, uintptr_t branchaddr, size_t len)
         return 0;
     }
 
-    // make the page writable before overwriting the insns
     if (!(old_protection & PROT_WRITE)) {
         if (mprotect((void *)aligned_addr, aligned_size,
                 PROT_READ | PROT_WRITE | PROT_EXEC) == -1) {
@@ -55,17 +53,14 @@ GPWNAPI uintptr_t arm64_detour(uintptr_t addr, uintptr_t branchaddr, size_t len)
             return 0;
         }
     }
-    // copy ADR LDR BR shell and store absolute branch target after it
     for (size_t i = 0; i < sizeof(shHookCode) / 4; i++)
         ((uint32_t *)addr)[i] = shHookCode[i];
     *(uint64_t *)(addr + sizeof(shHookCode)) = branchaddr;
-    // fill leftover stolen bytes with NOP
     if (len > 20) {
         for (size_t i = (sizeof(shHookCode) / 4) + 2; i < (len / 4); i++)
             ((uint32_t *)addr)[i] = nopBytes;
     }
     clear_cache((void *)addr, (void *)(addr + len));
-    // restore original protection after the patch
     if (!(old_protection & PROT_WRITE)) {
         if (mprotect((void *)aligned_addr, aligned_size, old_protection) == -1) {
             GPWN_LOG("arm64_detour() warning: can't restore memory protection, at address: %p\n",

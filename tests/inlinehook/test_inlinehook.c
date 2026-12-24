@@ -1,8 +1,11 @@
 #include "inlinehook.h"
 #include "mem.h"
 #include "platform.h"
+#include "proc.h"
 #include "victim.h"
 #include "tester/suite.h"
+
+#include <string.h>
 
 static int g_hook_hits;
 static int (*g_add_orig)(int, int);
@@ -115,6 +118,71 @@ static int test_pac_strip_hook(void)
 	return 0;
 }
 
+static int (*g_outer_orig)(int, int);
+
+static int hook_outer_add(int a, int b)
+{
+	return g_outer_orig(a, b) + 1000;
+}
+
+static int check_small_hook(int inner_mode, int outer_mode)
+{
+	uint8_t before[32];
+	uint8_t after[32];
+	hook_handle *inner;
+	hook_handle *outer;
+	void *inner_page;
+
+	TEST_REQUIRE(read_mem(before, (void *)victim_add, sizeof(before)), "read site");
+	inner = hook_addr((void *)victim_add, (void *)hook_add,
+		(void **)&g_add_orig, inner_mode);
+	TEST_REQUIRE(inner != 0, "inner hook");
+	TEST_REQUIRE(victim_add(2, 3) == 105, "inner value");
+	outer = hook_addr((void *)victim_add, (void *)hook_outer_add,
+		(void **)&g_outer_orig, outer_mode);
+	TEST_REQUIRE(outer != 0, "outer hook");
+	TEST_REQUIRE(victim_add(2, 3) == 1105, "chained value");
+	TEST_REQUIRE(rm_hook(outer), "rm outer");
+	TEST_REQUIRE(victim_add(2, 3) == 105, "inner value after rm outer");
+	inner_page = inner->trampoline_addr;
+	TEST_REQUIRE(rm_hook(inner), "rm inner");
+	TEST_REQUIRE(victim_add(2, 3) == 5, "restored value");
+	TEST_REQUIRE(read_mem(after, (void *)victim_add, sizeof(after)), "reread site");
+	TEST_REQUIRE(memcmp(before, after, sizeof(before)) == 0, "restored bytes");
+	if (inner_page)
+		TEST_REQUIRE(get_prot((uintptr_t)inner_page) == -1,
+			"freed trampoline still listed as mapped");
+	return 0;
+}
+
+/* The outer shell must not be longer than the inner one: the inner original
+ * resumes right after the inner shell. */
+static int test_small_modes(void)
+{
+	static const struct {
+		int inner;
+		int outer;
+	} pairs[] = {
+		{ 0, 0 },
+		{ 0, GPWN_AARCH64_MICROHOOK },
+		{ 0, GPWN_AARCH64_NANOHOOK },
+		{ GPWN_AARCH64_MICROHOOK, GPWN_AARCH64_MICROHOOK },
+		{ GPWN_AARCH64_MICROHOOK, GPWN_AARCH64_NANOHOOK },
+		{ GPWN_AARCH64_NANOHOOK, GPWN_AARCH64_NANOHOOK },
+		{ GPWN_AARCH64_NANOHOOK | GPWN_HOOK_FALLBACK, GPWN_AARCH64_NANOHOOK },
+		{ GPWN_AARCH64_MICROHOOK | GPWN_HOOK_FALLBACK, GPWN_AARCH64_MICROHOOK },
+	};
+
+	for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+		if (check_small_hook(pairs[i].inner, pairs[i].outer)) {
+			fprintf(stderr, "inner mode %#x outer mode %#x\n",
+				pairs[i].inner, pairs[i].outer);
+			return 1;
+		}
+	}
+	return 0;
+}
+
 static int test_ldr_literal_reload(void)
 {
 	hook_handle *h;
@@ -148,5 +216,6 @@ TEST_MAIN("inlinehook",
 #if defined(__aarch64__)
 	, TEST_CASE(test_pac_strip_hook)
 	, TEST_CASE(test_ldr_literal_reload)
+	, TEST_CASE(test_small_modes)
 #endif
 )

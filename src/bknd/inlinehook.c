@@ -9,7 +9,6 @@
 
 #include "platform.h"
 
-#include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <stdint.h>
@@ -19,62 +18,33 @@
 #include <sys/mman.h>
 
 #include "mem.h"
-#include "nop.h"
-#include "proc.h"
 #include "inlinehook.h"
 #include "multihook.h"
-#include "platform.h"
+#include "hook_shell.h"
 
-#if defined(__x86_64__) || defined(__amd64__) || defined(__i386__) || defined(__x86__)
-#include "hook86.h"
-#include "reloc.h"
-#elif defined(__arm__) || defined(__aarch64__)
+#if defined(__aarch64__)
 #include "armhook.h"
 #include "reloc.h"
-#endif
 
-#ifdef __aarch64__
-#define AARCH64_LEGACY_HOOKBYTES_LEN 20
-#define AARCH64_MICRO_HOOKBYTES_LEN  12
-#define AARCH64_NANO_HOOKBYTES_LEN    4
-#define AARCH64_MULTI_HOOKBYTES_LEN  16
-#define MAX_BUFFERLEN 64
-#define RELOC_OUT_CAP 256
-#define GPWN_A64_MODE_MASK (GPWN_AARCH64_LEGACYHOOK | GPWN_AARCH64_MICROHOOK | GPWN_AARCH64_NANOHOOK)
+enum {
+    A64_NANO_SHELL_LEN = 4,
+    RELOC_OUT_CAP = 256,
+    MAX_JUMP_LEN = 32,
+};
+#define A64_SMALL_MODES (GPWN_AARCH64_MICROHOOK | GPWN_AARCH64_NANOHOOK)
 
-
-static inline int a64_write_shell16(void *site, void *dst)
+static int a64_allowed(int flags)
 {
-    // fixed 16B shell LDR X17 [PC,#8] BR X17 then absolute target
-    uint8_t b[AARCH64_MULTI_HOOKBYTES_LEN];
-    uint32_t w0 = 0x58000051u;
-    uint32_t w1 = 0xd61f0220u;
-    uint64_t t = (uint64_t)(uintptr_t)dst;
-    memcpy(b, &w0, 4);
-    memcpy(b + 4, &w1, 4);
-    memcpy(b + 8, &t, 8);
-    return write_mem(site, b, sizeof(b));
+    int modes = flags & (A64_SMALL_MODES | GPWN_AARCH64_LEGACYHOOK);
+    if (!(flags & GPWN_HOOK_FALLBACK))
+        return modes;
+    if (modes & GPWN_AARCH64_NANOHOOK)
+        modes |= GPWN_AARCH64_MICROHOOK;
+    return modes | GPWN_AARCH64_LEGACYHOOK;
 }
 
-static inline int a64_allowed(int flags)
-{
-    // expand chosen modes when fallback is allowed
-    int modes = flags & GPWN_A64_MODE_MASK;
-    if (!modes)
-        return GPWN_A64_MODE_MASK;
-    if (flags & GPWN_HOOK_FALLBACK) {
-        int a = modes;
-        if (modes & GPWN_AARCH64_NANOHOOK)
-            a |= GPWN_AARCH64_MICROHOOK | GPWN_AARCH64_LEGACYHOOK;
-        if (modes & GPWN_AARCH64_MICROHOOK)
-            a |= GPWN_AARCH64_LEGACYHOOK;
-        return a;
-    }
-    return modes;
-}
-
-static inline uint32_t encode_adrp(int64_t offset) {
-    // encode ADRP X17 with signed 32 bit page offset
+/* adrp x17. 0 when out of range */
+static uint32_t encode_adrp(int64_t offset) {
     if(offset <= -((int64_t)1 << 32) || offset >= (((int64_t)1 << 32) - 1))
         return 0;
     int64_t page_offset = offset >> 12;
@@ -82,628 +52,203 @@ static inline uint32_t encode_adrp(int64_t offset) {
     uint32_t immhi = ((page_offset >> 2) & 0x7FFFF) << 5;
     return 0x90000000 | immhi | immlo | 17;
 }
-static inline uint32_t encode_b(int32_t offset) {
-    // encode near B with signed 26 bit word offset
-    if(offset < -((int32_t)1 << 27) || offset >= ((int32_t)1 << 27))
-        return 0;
-    int32_t imm26 = (int32_t)(offset >> 2);
-    uint32_t imm26_masked = (uint32_t)imm26 & 0x03FFFFFF;
-    return 0x14000000 | imm26_masked;
-}
 
-
-static int a64_chain_prev(const uint8_t *buf, uintptr_t site,
-    uintptr_t *prev_out, size_t *steal_out)
+static int64_t trampoline_delta(const hook_handle *handle)
 {
-    // site already hooked recover previous target for chaining
-    const uint32_t *w = (const uint32_t *)buf;
-
-    // multi shell LDR X17 BR X17 with absolute target at +8
-    if (w[0] == 0x58000051u && w[1] == 0xd61f0220u) {
-        uint64_t t;
-        memcpy(&t, buf + 8, 8);
-        *prev_out = (uintptr_t)t;
-        *steal_out = AARCH64_MULTI_HOOKBYTES_LEN;
-        return 1;
-    }
-
-    // legacy ADR LDR BR with absolute pointer in stolen bytes
-    if (w[0] == 0x10000071u && w[1] == 0xf9400231u && w[2] == 0xd61f0220u) {
-        uint64_t t;
-        memcpy(&t, buf + 12, 8);
-        *prev_out = (uintptr_t)t;
-        *steal_out = AARCH64_LEGACY_HOOKBYTES_LEN;
-        return 1;
-    }
-
-    // micro ADRP X17 LDR X17 BR X17 pointer lives on tramp page
-    if ((w[0] & 0x9F00001Fu) == 0x90000011u && w[1] == 0xf9400231u
-            && w[2] == 0xd61f0220u) {
-        uint32_t insn = w[0];
-        int64_t immlo = (insn >> 29) & 3;
-        int64_t immhi = (insn >> 5) & 0x7FFFF;
-        int64_t pageoff = (immhi << 2) | immlo;
-        if (pageoff & (1ll << 20))
-            pageoff |= ~((1ll << 21) - 1);
-        uintptr_t page = (site & ~((uintptr_t)0xfff))
-            + (uintptr_t)(pageoff << 12);
-        *prev_out = *(const uintptr_t *)page;
-        *steal_out = AARCH64_MICRO_HOOKBYTES_LEN;
-        return 1;
-    }
-
-    return 0;
+    return (int64_t)(uintptr_t)handle->trampoline_addr
+        - (int64_t)(uintptr_t)handle->address;
 }
-#elif defined(__arm__)
-#define ARM_LEGACY_HOOKBYTES_LEN 8
-#define ARM_NANO_HOOKBYTES_LEN    4
-#define ARM_THUMB_HOOKBYTES_LEN   8
-#define MAX_BUFFERLEN 64
-#define RELOC_OUT_CAP 256
-#define GPWN_ARM_MODE_MASK (GPWN_ARM_LEGACYHOOK | GPWN_ARM_NANOHOOK)
 
-static inline int arm_allowed(int flags)
+static void keep_stolen(hook_handle *handle, const uint8_t *code, size_t len)
 {
-    // expand chosen arm modes when fallback is allowed
-    int modes = flags & GPWN_ARM_MODE_MASK;
-    if (!modes)
-        return GPWN_ARM_MODE_MASK;
-    if (flags & GPWN_HOOK_FALLBACK) {
-        int a = modes;
-        if (modes & GPWN_ARM_NANOHOOK)
-            a |= GPWN_ARM_LEGACYHOOK;
-        return a;
+    memcpy(handle->backup, code, len);
+    handle->rbyte_len = len;
+}
+
+/* stolen instructions, then a jump back to the rest of the function */
+static bool emit_original(const hook_handle *handle, uint8_t *out, size_t cap,
+    size_t *len)
+{
+    gpwn_reloc_result rr;
+    uintptr_t site = (uintptr_t)handle->address;
+    if (!reloc_aarch64(site, handle->backup, handle->rbyte_len, out, cap, &rr))
+        return false;
+    *len = rr.reloc_size;
+    return reloc_aarch64_emit_jumpback(out, cap, len, site + rr.orig_size);
+}
+
+/* adrp x17, trampoline; ldr x17, [x17]; br x17 */
+static bool write_micro_shell(const hook_handle *handle)
+{
+    int64_t page_delta = ((int64_t)handle->trampoline_addr & ~(int64_t)0xfff)
+        - ((int64_t)handle->address & ~(int64_t)0xfff);
+    uint32_t shell[] = {
+        encode_adrp(page_delta), A64_LDR_X17_X17, A64_BR_X17,
+    };
+    return shell[0] && write_mem(handle->address, shell, sizeof(shell));
+}
+
+/* The install functions return the entry that reaches the original, or NULL. */
+
+/* The site is already hooked: keep its shell style, original is the old target. */
+static void *install_chained(hook_handle *handle, uintptr_t prev)
+{
+    uint8_t *tramp = handle->trampoline_addr;
+    uint8_t code[sizeof(void *) + MAX_JUMP_LEN];
+    size_t entry = 0;
+    if (handle->rbyte_len == A64_MICRO_SHELL_LEN) {
+        memcpy(code, &handle->fake, sizeof(void *));
+        entry = sizeof(void *);
     }
-    return modes;
-}
+    size_t len = entry;
+    if (!reloc_aarch64_emit_jumpback(code, sizeof(code), &len, prev)
+        || !write_mem(tramp, code, len))
+        return NULL;
 
-static inline uint32_t encode_b_a32(int32_t offset) {
-    // encode A32 near B accounting for PC+8
-    int32_t word_offset = (offset - 8) >> 2;
-    if (word_offset < -0x800000 || word_offset > 0x7FFFFF)
-        return 0;
-    word_offset &= 0x00FFFFFF;
-    return 0xEA000000 | word_offset;
-}
-#elif defined(__x86_64__) || defined(__amd64__) || defined(__i386__) || defined(__x86__)
-#define X86_HOOKBYTES_LEN 16
-#define MAX_BUFFERLEN X86_HOOKBYTES_LEN
-#endif
-
-
-#if defined(__x86_64__) || defined(__amd64__) || defined(__i386__) || defined(__x86__)
-static inline size_t x86_instruction_length(const uint8_t *code, size_t max_len, int is_64bit) {
-	return x86_insn_len(code, max_len, is_64bit);
-}
-#endif
-
-static void fail_handle(hook_handle *handle, size_t page_size) {
-    if (handle->trampoline_addr && handle->trampoline_addr != MAP_FAILED) {
-        munmap(handle->trampoline_addr, page_size);
+    bool patched;
+    handle->flags = GPWN_AARCH64_LEGACYHOOK;
+    if (handle->rbyte_len == A64_MICRO_SHELL_LEN) {
+        handle->flags = GPWN_AARCH64_MICROHOOK;
+        patched = write_micro_shell(handle);
+    } else if (handle->rbyte_len == A64_MULTI_SHELL_LEN) {
+        patched = a64_write_multi_shell(handle->address, handle->fake);
+    } else {
+        patched = arm64_detour((uintptr_t)handle->address,
+            (uintptr_t)handle->fake, A64_LEGACY_SHELL_LEN) != 0;
     }
-    free(handle);
+    return patched ? tramp + entry : NULL;
 }
+
+/* b trampoline. The trampoline jumps to fake, the original follows it. */
+static void *install_nano(hook_handle *handle)
+{
+    uint8_t *tramp = handle->trampoline_addr;
+    uint8_t original[RELOC_OUT_CAP];
+    uint8_t code[RELOC_OUT_CAP + MAX_JUMP_LEN];
+    size_t original_len;
+    size_t entry = 0;
+    if (!emit_original(handle, original, sizeof(original), &original_len)
+        || !reloc_aarch64_emit_jumpback(code, sizeof(code), &entry,
+            (uintptr_t)handle->fake))
+        return NULL;
+    memcpy(code + entry, original, original_len);
+    if (!write_mem(tramp, code, entry + original_len))
+        return NULL;
+
+    uint32_t words = (uint32_t)(trampoline_delta(handle) >> 2);
+    uint32_t b_tramp = 0x14000000u | (words & 0x03ffffffu);
+    if (!write_mem(handle->address, &b_tramp, sizeof(b_tramp)))
+        return NULL;
+    handle->flags = GPWN_AARCH64_NANOHOOK;
+    return tramp + entry;
+}
+
+/* The trampoline starts with the fake pointer the micro shell loads. */
+static void *install_micro(hook_handle *handle)
+{
+    uint8_t *tramp = handle->trampoline_addr;
+    uint8_t code[sizeof(void *) + RELOC_OUT_CAP];
+    size_t entry = sizeof(void *);
+    size_t original_len;
+    memcpy(code, &handle->fake, sizeof(void *));
+    if (!emit_original(handle, code + entry, RELOC_OUT_CAP, &original_len)
+        || !write_mem(tramp, code, entry + original_len)
+        || !write_micro_shell(handle))
+        return NULL;
+    handle->flags = GPWN_AARCH64_MICROHOOK;
+    return tramp + entry;
+}
+
+static void *install_legacy(hook_handle *handle)
+{
+    uint8_t original[RELOC_OUT_CAP];
+    size_t original_len;
+    if (!emit_original(handle, original, sizeof(original), &original_len)
+        || !write_mem(handle->trampoline_addr, original, original_len)
+        || !arm64_detour((uintptr_t)handle->address, (uintptr_t)handle->fake,
+            A64_LEGACY_SHELL_LEN))
+        return NULL;
+    handle->flags = GPWN_AARCH64_LEGACYHOOK;
+    return handle->trampoline_addr;
+}
+
+static bool is_within(int64_t delta, unsigned bits)
+{
+    return delta >= -((int64_t)1 << bits) && delta < ((int64_t)1 << bits) - 1;
+}
+
+static void *install(hook_handle *handle, int flags)
+{
+    uint8_t code[sizeof(handle->backup)];
+    if (!read_mem(code, handle->address, sizeof(code))) {
+        GPWN_LOG("hook_addr() error: read_mem() failed.\n");
+        return NULL;
+    }
+
+    uintptr_t prev = 0;
+    size_t shell_len = 0;
+    if (a64_read_shell(code, (uintptr_t)handle->address, &prev, &shell_len)
+        && prev) {
+        keep_stolen(handle, code, shell_len);
+        return install_chained(handle, (uintptr_t)pac_strip((void *)prev));
+    }
+
+    int allowed = a64_allowed(flags);
+    int64_t delta = trampoline_delta(handle);
+    if ((allowed & GPWN_AARCH64_NANOHOOK) && is_within(delta, 27)) {
+        keep_stolen(handle, code, A64_NANO_SHELL_LEN);
+        return install_nano(handle);
+    }
+    if ((allowed & GPWN_AARCH64_MICROHOOK) && is_within(delta, 32)) {
+        keep_stolen(handle, code, A64_MICRO_SHELL_LEN);
+        return install_micro(handle);
+    }
+    if (allowed & GPWN_AARCH64_LEGACYHOOK) {
+        keep_stolen(handle, code, A64_LEGACY_SHELL_LEN);
+        return install_legacy(handle);
+    }
+    return NULL;
+}
+
+static hook_handle *hook_small(void *address, void *fake,
+    void **original_func, int flags)
+{
+    hook_handle *handle = calloc(1, sizeof(hook_handle));
+    if (!handle) {
+        GPWN_LOG("hook_addr() error: calloc() failed.: %s\n", strerror(errno));
+        return NULL;
+    }
+    handle->address = pac_strip(address);
+    handle->fake = pac_strip(fake);
+
+    size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+    void *page = mmap_near(handle->address, page_size, PROT_EXEC | PROT_READ);
+    if (page == MAP_FAILED) {
+        GPWN_LOG("hook_addr() error: mmap() failed.: %s\n", strerror(errno));
+        free(handle);
+        return NULL;
+    }
+    handle->trampoline_addr = page;
+
+    void *original = install(handle, flags);
+    if (!original) {
+        free_hook_page(page, page_size);
+        free(handle);
+        return NULL;
+    }
+    *original_func = original;
+    return handle;
+}
+#endif
 
 GPWNAPI hook_handle* hook_addr(void *address, void *fake, void **original_func, int flags) {
     if (!address || !fake || !original_func)
         return 0;
 #if defined(__aarch64__)
-    // default and legacy only paths use the multi hook site shell
-    if (!((flags & GPWN_A64_MODE_MASK)
-            & (GPWN_AARCH64_NANOHOOK | GPWN_AARCH64_MICROHOOK)))
-        return multi_hook(address, fake, original_func, flags);
-#else
-    // on arm and x86 multi hook owns the classic install
+    if (flags & A64_SMALL_MODES)
+        return hook_small(address, fake, original_func, flags);
+#endif
     return multi_hook(address, fake, original_func, flags);
-#endif
-    address = pac_strip(address);
-    fake = pac_strip(fake);
-    hook_handle *handle = calloc(1, sizeof(hook_handle));
-    if (!handle) {
-        GPWN_LOG("hook_addr() error: malloc() failed.: %s\n", strerror(errno));
-        return 0;
-    }
-    size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
-
-#if defined(__arm__)
-    // Thumb funcs carry the low bit so strip it before patching
-    int is_thumb = GPWN_IS_THUMB_ADDR(address);
-    void *patch_addr = GPWN_STRIP_THUMB(address);
-    handle->address = patch_addr;
-    handle->fake = fake;
-    if (is_thumb)
-        handle->flags |= GPWN_ARM_THUMB;
-#else
-    handle->address = address;
-    handle->fake = fake;
-    void *patch_addr = address;
-#endif
-    handle->flags |= 0;
-    handle->rbyte_len = 0;
-
-    void *aligned_addr = (void *)((uintptr_t)patch_addr & ~(page_size - 1));
-
-    // allocate executable trampoline page near the target when possible
-    handle->trampoline_addr = mmap_near(aligned_addr, page_size, PROT_EXEC | PROT_READ);
-    if (handle->trampoline_addr == MAP_FAILED) {
-        GPWN_LOG("hook_addr() error: mmap() failed.: %s\n", strerror(errno));
-        free(handle);
-        return 0;
-    }
-
-    // read original bytes we may steal for the trampoline
-    uint8_t mem_buffer[MAX_BUFFERLEN];
-    if (!read_mem(mem_buffer, patch_addr, MAX_BUFFERLEN > 32 ? 32 : MAX_BUFFERLEN)) {
-        GPWN_LOG("hook_addr() error: read_mem() failed.\n");
-        fail_handle(handle, page_size);
-        return 0;
-    }
-
-#ifdef __aarch64__
-    {
-        // trampoline is relocated stolen bytes plus jump back
-        size_t steal = AARCH64_LEGACY_HOOKBYTES_LEN;
-        int64_t tdelta = (int64_t)(uintptr_t)handle->trampoline_addr
-            - (int64_t)(uintptr_t)patch_addr;
-        int allowed = a64_allowed(flags);
-
-        {
-            uintptr_t prev = 0;
-            size_t csteal = 0;
-            // already hooked so chain to previous fake instead of reloc
-            if (a64_chain_prev(mem_buffer, (uintptr_t)patch_addr, &prev, &csteal)
-                    && prev) {
-                prev = (uintptr_t)pac_strip((void *)prev);
-                memcpy(handle->backup, mem_buffer, csteal);
-                handle->rbyte_len = csteal;
-                uint8_t tramp[64];
-                size_t tlen = 0;
-
-                if (csteal == AARCH64_LEGACY_HOOKBYTES_LEN) {
-                    if (!reloc_aarch64_emit_jumpback(tramp, sizeof(tramp), &tlen, prev)
-                            || !write_mem(handle->trampoline_addr, tramp, tlen)
-                            || !arm64_detour((uintptr_t)patch_addr, (uintptr_t)fake,
-                                AARCH64_LEGACY_HOOKBYTES_LEN)) {
-                        fail_handle(handle, page_size);
-                        return 0;
-                    }
-                    handle->flags = GPWN_AARCH64_LEGACYHOOK;
-                    *original_func = handle->trampoline_addr;
-                    return handle;
-                }
-
-                if (csteal == AARCH64_MULTI_HOOKBYTES_LEN) {
-                    // keep 16B multi shell so later jumpbacks stay valid
-                    if (!reloc_aarch64_emit_jumpback(tramp, sizeof(tramp), &tlen, prev)
-                            || !write_mem(handle->trampoline_addr, tramp, tlen)
-                            || !a64_write_shell16((void *)patch_addr, fake)) {
-                        fail_handle(handle, page_size);
-                        return 0;
-                    }
-                    handle->flags = GPWN_AARCH64_LEGACYHOOK;
-                    *original_func = handle->trampoline_addr;
-                    return handle;
-                }
-
-                if (csteal == AARCH64_MICRO_HOOKBYTES_LEN) {
-                    memcpy(tramp, &fake, 8);
-                    tlen = 8;
-                    if (!reloc_aarch64_emit_jumpback(tramp, sizeof(tramp), &tlen, prev)
-                            || !write_mem(handle->trampoline_addr, tramp, tlen)) {
-                        fail_handle(handle, page_size);
-                        return 0;
-                    }
-                    uint32_t hook_bytes[3];
-                    hook_bytes[0] = encode_adrp(
-                        ((int64_t)handle->trampoline_addr & ~((int64_t)0xfff))
-                        - ((int64_t)patch_addr & ~((int64_t)0xfff)));
-                    hook_bytes[1] = 0xf9400231;
-                    hook_bytes[2] = 0xd61f0220;
-                    if (!hook_bytes[0]
-                            || !write_mem(patch_addr, hook_bytes, AARCH64_MICRO_HOOKBYTES_LEN)) {
-                        fail_handle(handle, page_size);
-                        return 0;
-                    }
-                    handle->flags = GPWN_AARCH64_MICROHOOK;
-                    *original_func = (void *)((uintptr_t)handle->trampoline_addr + 8);
-                    return handle;
-                }
-
-            }
-        }
-
-        // nano near B when trampoline is within +/-128MiB
-        if ((allowed & GPWN_AARCH64_NANOHOOK) &&
-            tdelta >= -((int64_t)1 << 27) && tdelta < (((int64_t)1 << 27) - 1)) {
-            steal = AARCH64_NANO_HOOKBYTES_LEN;
-            memcpy(handle->backup, mem_buffer, steal);
-            handle->rbyte_len = steal;
-            uint8_t reloc_buf[RELOC_OUT_CAP];
-            gpwn_reloc_result rr;
-            if (!reloc_aarch64((uintptr_t)patch_addr, mem_buffer, steal,
-                    reloc_buf, sizeof(reloc_buf), &rr)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            size_t tlen = rr.reloc_size;
-            if (!reloc_aarch64_emit_jumpback(reloc_buf, sizeof(reloc_buf), &tlen,
-                    (uintptr_t)patch_addr + rr.orig_size)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-
-            // tramp jumps to fake first then runs relocated original
-            uint8_t tramp[RELOC_OUT_CAP + 32];
-            size_t toff = 0;
-            if (!reloc_aarch64_emit_jumpback(tramp, sizeof(tramp), &toff, (uintptr_t)fake)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            size_t orig_off = toff;
-            memcpy(tramp + toff, reloc_buf, tlen);
-            toff += tlen;
-            if (!write_mem(handle->trampoline_addr, tramp, toff)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            uint32_t b_opcode = encode_b((int32_t)tdelta);
-            if (!b_opcode || !write_mem(patch_addr, &b_opcode, 4)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            handle->flags = GPWN_AARCH64_NANOHOOK;
-            *original_func = (void *)((uintptr_t)handle->trampoline_addr + orig_off);
-            return handle;
-        }
-
-        // micro ADRP when trampoline is within signed 32 bit page range
-        if ((allowed & GPWN_AARCH64_MICROHOOK) &&
-            tdelta >= -((int64_t)1 << 32) && tdelta < (((int64_t)1 << 32) - 1)) {
-            steal = AARCH64_MICRO_HOOKBYTES_LEN;
-            memcpy(handle->backup, mem_buffer, steal);
-            handle->rbyte_len = steal;
-            uint8_t reloc_buf[RELOC_OUT_CAP];
-            gpwn_reloc_result rr;
-            if (!reloc_aarch64((uintptr_t)patch_addr, mem_buffer, steal,
-                    reloc_buf, sizeof(reloc_buf), &rr)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            size_t tlen = rr.reloc_size;
-            if (!reloc_aarch64_emit_jumpback(reloc_buf, sizeof(reloc_buf), &tlen,
-                    (uintptr_t)patch_addr + rr.orig_size)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            uint8_t tramp[RELOC_OUT_CAP + 16];
-            memcpy(tramp, &fake, 8);
-            memcpy(tramp + 8, reloc_buf, tlen);
-            if (!write_mem(handle->trampoline_addr, tramp, 8 + tlen)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            uint32_t hook_bytes[3];
-            hook_bytes[0] = encode_adrp(((int64_t)handle->trampoline_addr & ~((int64_t)0xfff))
-                - ((int64_t)patch_addr & ~((int64_t)0xfff)));
-            hook_bytes[1] = 0xf9400231;
-            hook_bytes[2] = 0xd61f0220;
-            if (!hook_bytes[0] || !write_mem(patch_addr, hook_bytes, AARCH64_MICRO_HOOKBYTES_LEN)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            handle->flags = GPWN_AARCH64_MICROHOOK;
-            *original_func = (void *)((uintptr_t)handle->trampoline_addr + 8);
-            return handle;
-        }
-
-        // legacy ADR LDR BR stores absolute pointer in stolen bytes
-        if (allowed & GPWN_AARCH64_LEGACYHOOK) {
-            steal = AARCH64_LEGACY_HOOKBYTES_LEN;
-            memcpy(handle->backup, mem_buffer, steal);
-            handle->rbyte_len = steal;
-            uint8_t reloc_buf[RELOC_OUT_CAP];
-            gpwn_reloc_result rr;
-            if (!reloc_aarch64((uintptr_t)patch_addr, mem_buffer, steal,
-                    reloc_buf, sizeof(reloc_buf), &rr)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            size_t tlen = rr.reloc_size;
-            if (!reloc_aarch64_emit_jumpback(reloc_buf, sizeof(reloc_buf), &tlen,
-                    (uintptr_t)patch_addr + rr.orig_size)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            if (!write_mem(handle->trampoline_addr, reloc_buf, tlen)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            if (!arm64_detour((uintptr_t)patch_addr, (uintptr_t)fake, AARCH64_LEGACY_HOOKBYTES_LEN)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            handle->flags = GPWN_AARCH64_LEGACYHOOK;
-            *original_func = handle->trampoline_addr;
-            return handle;
-        }
-    }
-#elif defined(__arm__)
-    {
-        int64_t tdelta = (int64_t)(uintptr_t)handle->trampoline_addr
-            - (int64_t)(uintptr_t)patch_addr;
-        int allowed = arm_allowed(flags);
-        size_t steal;
-
-        // Thumb needs different steal length and thumb_detour
-        if (is_thumb) {
-            size_t need = ((uintptr_t)patch_addr & 2) ? 10 : ARM_THUMB_HOOKBYTES_LEN;
-            steal = thumb_steal_len(mem_buffer, need,
-                MAX_BUFFERLEN > 32 ? 32 : MAX_BUFFERLEN);
-            if (!steal) {
-                GPWN_LOG("hook_addr() error: thumb steal len failed.\n");
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            memcpy(handle->backup, mem_buffer, steal);
-            handle->rbyte_len = steal;
-            uint8_t reloc_buf[RELOC_OUT_CAP];
-            gpwn_reloc_result rr;
-            if (!reloc_arm((uintptr_t)patch_addr, mem_buffer, steal, 1,
-                    reloc_buf, sizeof(reloc_buf), &rr)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            size_t tlen = rr.reloc_size;
-            if (!reloc_arm_emit_jumpback(reloc_buf, sizeof(reloc_buf), &tlen,
-                    (uintptr_t)patch_addr + rr.orig_size, 1)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            if (!write_mem(handle->trampoline_addr, reloc_buf, tlen)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            if (!thumb_detour((uintptr_t)patch_addr, (uintptr_t)fake, steal)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            handle->flags = GPWN_ARM_LEGACYHOOK | GPWN_ARM_THUMB;
-            *original_func = GPWN_SET_THUMB(handle->trampoline_addr);
-            return handle;
-        }
-
-        // A32 nano near B when trampoline is in range
-        if ((allowed & GPWN_ARM_NANOHOOK) &&
-            tdelta >= -((int64_t)1 << 27) && tdelta < (((int64_t)1 << 27) - 1)) {
-            steal = ARM_NANO_HOOKBYTES_LEN;
-            memcpy(handle->backup, mem_buffer, steal);
-            handle->rbyte_len = steal;
-            uint8_t reloc_buf[RELOC_OUT_CAP];
-            gpwn_reloc_result rr;
-            if (!reloc_arm((uintptr_t)patch_addr, mem_buffer, steal, 0,
-                    reloc_buf, sizeof(reloc_buf), &rr)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            size_t tlen = rr.reloc_size;
-            if (!reloc_arm_emit_jumpback(reloc_buf, sizeof(reloc_buf), &tlen,
-                    (uintptr_t)patch_addr + rr.orig_size, 0)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            uint8_t tramp[RELOC_OUT_CAP + 16];
-            size_t toff = 0;
-            if (!reloc_arm_emit_jumpback(tramp, sizeof(tramp), &toff, (uintptr_t)fake, 0)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            size_t orig_off = toff;
-            memcpy(tramp + toff, reloc_buf, tlen);
-            toff += tlen;
-            if (!write_mem(handle->trampoline_addr, tramp, toff)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            uint32_t b_opcode = encode_b_a32((int32_t)tdelta);
-            if (!b_opcode || !write_mem(patch_addr, &b_opcode, 4)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            handle->flags = GPWN_ARM_NANOHOOK;
-            *original_func = (void *)((uintptr_t)handle->trampoline_addr + orig_off);
-            return handle;
-        }
-
-        // A32 legacy absolute LDR PC detour
-        if (allowed & GPWN_ARM_LEGACYHOOK) {
-            steal = ARM_LEGACY_HOOKBYTES_LEN;
-            memcpy(handle->backup, mem_buffer, steal);
-            handle->rbyte_len = steal;
-            uint8_t reloc_buf[RELOC_OUT_CAP];
-            gpwn_reloc_result rr;
-            if (!reloc_arm((uintptr_t)patch_addr, mem_buffer, steal, 0,
-                    reloc_buf, sizeof(reloc_buf), &rr)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            size_t tlen = rr.reloc_size;
-            if (!reloc_arm_emit_jumpback(reloc_buf, sizeof(reloc_buf), &tlen,
-                    (uintptr_t)patch_addr + rr.orig_size, 0)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            if (!write_mem(handle->trampoline_addr, reloc_buf, tlen)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            if (!arm32_detour((uintptr_t)patch_addr, (uintptr_t)fake, ARM_LEGACY_HOOKBYTES_LEN)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            handle->flags = GPWN_ARM_LEGACYHOOK;
-            *original_func = handle->trampoline_addr;
-            return handle;
-        }
-    }
-#elif defined(__x86_64__) || defined(__amd64__) || defined(__i386__) || defined(__x86__)
-    {
-        size_t inst_len = 0;
-        // trampoline must stay within signed 32 bit relative range
-        if ((address - handle->trampoline_addr > 2147483647) ||
-            (address - handle->trampoline_addr < -2147483648)) {
-            GPWN_LOG("hook_addr() error: memory isn't in range, hook failed.\n");
-            fail_handle(handle, page_size);
-            return 0;
-        }
-        // prefer short relative JMP when fake is close enough
-        if ((fake - address - 5 < (intptr_t)2147483647) &&
-            (fake - address - 5 > (intptr_t)-2147483648)) {
-            do {
-#if defined(__x86_64__) || defined(__amd64__)
-                inst_len += x86_instruction_length(mem_buffer + inst_len, MAX_BUFFERLEN, 1);
-#else
-                inst_len += x86_instruction_length(mem_buffer + inst_len, MAX_BUFFERLEN, 0);
-#endif
-            } while (inst_len < 5 && inst_len < MAX_BUFFERLEN);
-            handle->rbyte_len = inst_len;
-            memcpy(handle->backup, mem_buffer, inst_len);
-            handle->flags = GPWN_X86_SHORTHOOK;
-            {
-#if defined(__x86_64__) || defined(__amd64__)
-                int is64 = 1;
-#else
-                int is64 = 0;
-#endif
-                uint8_t reloc_buf[MAX_BUFFERLEN];
-                memcpy(reloc_buf, mem_buffer, inst_len);
-                if (!x86_reloc(reloc_buf, (uintptr_t)handle->trampoline_addr,
-                        mem_buffer, (uintptr_t)address, inst_len, is64)) {
-                    fail_handle(handle, page_size);
-                    return 0;
-                }
-                if (!write_mem(handle->trampoline_addr, reloc_buf, inst_len)) {
-                    fail_handle(handle, page_size);
-                    return 0;
-                }
-            }
-            if (!hook_x86((void *)((uintptr_t)handle->trampoline_addr + inst_len),
-                    (void *)((uintptr_t)address + inst_len), 5)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            if (!hook_x86(address, fake, inst_len)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            *original_func = handle->trampoline_addr;
-            return handle;
-        }
-        // long hook when fake is outside signed E9 range
-        {
-#if defined(__x86_64__) || defined(__amd64__)
-            int is64 = 1;
-            size_t need = 6;
-#else
-            int is64 = 0;
-            size_t need = 6;
-#endif
-            inst_len = 0;
-            do {
-                size_t l = x86_instruction_length(mem_buffer + inst_len,
-                    MAX_BUFFERLEN - inst_len, is64);
-                if (!l)
-                    break;
-                inst_len += l;
-            } while (inst_len < need && inst_len < MAX_BUFFERLEN);
-            if (inst_len < need) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            handle->rbyte_len = inst_len;
-            memcpy(handle->backup, mem_buffer, inst_len);
-            handle->flags = GPWN_X86_LONGHOOK;
-#if defined(__x86_64__) || defined(__amd64__)
-            // FF 25 through pointer parked at trampoline head
-            if (!write_mem(handle->trampoline_addr, &fake, sizeof(void *))) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            {
-                uint8_t reloc_buf[MAX_BUFFERLEN];
-                memcpy(reloc_buf, mem_buffer, inst_len);
-                if (!x86_reloc(reloc_buf,
-                        (uintptr_t)handle->trampoline_addr + sizeof(void *),
-                        mem_buffer, (uintptr_t)address, inst_len, 1)) {
-                    fail_handle(handle, page_size);
-                    return 0;
-                }
-                if (!write_mem((uint8_t *)handle->trampoline_addr + sizeof(void *),
-                        reloc_buf, inst_len)) {
-                    fail_handle(handle, page_size);
-                    return 0;
-                }
-            }
-            if (!hook_x86((uint8_t *)handle->trampoline_addr + sizeof(void *) + inst_len,
-                    (uint8_t *)address + inst_len, 5)) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            uint8_t jmprel[6] = {0xFF, 0x25, 0, 0, 0, 0};
-            *(int32_t *)(jmprel + 2) = (int32_t)((uintptr_t)handle->trampoline_addr
-                - ((uintptr_t)address + 6));
-            if (!patch_nop(address, inst_len)
-                    || !write_mem(address, jmprel, sizeof(jmprel))) {
-                fail_handle(handle, page_size);
-                return 0;
-            }
-            *original_func = (uint8_t *)handle->trampoline_addr + sizeof(void *);
-            return handle;
-#else
-            // push/ret abs shell at site, trampoline holds relocated original
-            {
-                uint8_t reloc_buf[MAX_BUFFERLEN];
-                memcpy(reloc_buf, mem_buffer, inst_len);
-                if (!x86_reloc(reloc_buf, (uintptr_t)handle->trampoline_addr,
-                        mem_buffer, (uintptr_t)address, inst_len, 0)) {
-                    fail_handle(handle, page_size);
-                    return 0;
-                }
-                if (!write_mem(handle->trampoline_addr, reloc_buf, inst_len)) {
-                    fail_handle(handle, page_size);
-                    return 0;
-                }
-            }
-            {
-                uint8_t jb[16];
-                size_t jn = x86_emit_abs_jump(jb,
-                    (uintptr_t)address + inst_len);
-                if (!jn || !write_mem((uint8_t *)handle->trampoline_addr + inst_len,
-                        jb, jn)) {
-                    fail_handle(handle, page_size);
-                    return 0;
-                }
-            }
-            {
-                uint8_t shell[16];
-                size_t sn = x86_emit_abs_jump(shell, (uintptr_t)fake);
-                if (!sn || sn > inst_len) {
-                    fail_handle(handle, page_size);
-                    return 0;
-                }
-                if (!patch_nop(address, inst_len)
-                        || !write_mem(address, shell, sn)) {
-                    fail_handle(handle, page_size);
-                    return 0;
-                }
-            }
-            *original_func = handle->trampoline_addr;
-            return handle;
-#endif
-        }
-    }
-#endif
-    fail_handle(handle, page_size);
-    return 0;
 }
 
 GPWNAPI bool rm_hook(hook_handle *handle) {
@@ -718,10 +263,7 @@ GPWNAPI bool rm_hook(hook_handle *handle) {
             return 0;
         }
     }
-    if (handle->trampoline_addr) {
-        size_t ps = (size_t)sysconf(_SC_PAGESIZE);
-        munmap(handle->trampoline_addr, ps);
-    }
+    free_hook_page(handle->trampoline_addr, (size_t)sysconf(_SC_PAGESIZE));
     free(handle);
     return 1;
 }

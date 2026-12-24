@@ -489,15 +489,25 @@ static vt_cache_entry g_vt_cache[VT_CACHE_ENTRIES];
 static unsigned g_vt_cache_next;
 static vt_layout g_vt_cache_layout;
 
+#if !defined(__ANDROID__) || (defined(__NDK_MAJOR__) && __NDK_MAJOR__ >= 22)
+#define VT_HAS_LOAD_COUNTERS 1 // older NDK headers lack dlpi_adds and dlpi_subs
+#endif
+
 static int vt_read_load_counters(struct dl_phdr_info *info, size_t size,
     void *arg) {
     vt_layout *layout = (vt_layout *)arg;
+#if defined(VT_HAS_LOAD_COUNTERS)
     // older loaders pass a shorter struct without the counters
     if (size >= offsetof(struct dl_phdr_info, dlpi_subs)
             + sizeof(info->dlpi_subs)) {
         layout->loads = info->dlpi_adds;
         layout->unloads = info->dlpi_subs;
     }
+#else
+    (void)info;
+    (void)size;
+    (void)layout;
+#endif
     return 1;
 }
 

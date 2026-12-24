@@ -147,6 +147,22 @@ static int test_a32_imm_load(void)
 	return 0;
 }
 
+static int test_thumb_mov_w(void)
+{
+	static const uint16_t mov_w_r8_50[2] = {0xf04f, 0x0832};
+	static const uint16_t movs_w_r3_7[2] = {0xf05f, 0x0307};
+	static const uint16_t orr_w_r8_r1_50[2] = {0xf041, 0x0832};
+	gpwn_imm_load il;
+
+	TEST_REQUIRE(thumb_imm_load(mov_w_r8_50, 4, 0, &il)
+		&& il.rd == 8 && il.imm == 50 && il.len == 4, "mov.w decode");
+	TEST_REQUIRE(thumb_imm_load(movs_w_r3_7, 4, 0, &il)
+		&& il.rd == 3 && il.imm == 7, "movs.w decode");
+	TEST_REQUIRE(!thumb_imm_load(orr_w_r8_r1_50, 4, 0, &il),
+		"orr.w is not a load");
+	return 0;
+}
+
 static int test_x86_imm_load(void)
 {
 	uint8_t buf[16];
@@ -170,4 +186,5 @@ TEST_MAIN("decode",
 	TEST_CASE(test_x86_prologue),
 	TEST_CASE(test_a64_imm_load),
 	TEST_CASE(test_a32_imm_load),
+	TEST_CASE(test_thumb_mov_w),
 	TEST_CASE(test_x86_imm_load))

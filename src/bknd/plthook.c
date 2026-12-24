@@ -95,6 +95,7 @@ typedef struct {
 
 typedef struct plt_reg {
     plthook_handle *h;
+    gpwn_slots slots; // a restored slot has a NULL ptr
     struct plt_reg *next;
 } plt_reg;
 
@@ -448,13 +449,12 @@ static int installed_value(void *v)
     return 0;
 }
 
-static int reg_valid(plthook_handle *h)
+static plt_reg *reg_find(const plthook_handle *h)
 {
-    for (plt_reg *r = plt_active; r; r = r->next) {
-        if (r->h == h)
-            return 1;
-    }
-    return 0;
+    plt_reg *r = plt_active;
+    while (r && r->h != h)
+        r = r->next;
+    return r;
 }
 
 static void reg_drop(plthook_handle *h)
@@ -469,11 +469,20 @@ static void reg_drop(plthook_handle *h)
     }
 }
 
-static int restore_slot(void **slot, void *original, void *installed)
+static bool restore_slots(gpwn_slots *slots, void *installed)
 {
-    if (!slot || !installed)
-        return 0;
-    return write_mem_expect(slot, &original, sizeof(original), &installed);
+    bool ok = true;
+    for (size_t i = 0; i < slots->n; i++) {
+        gpwn_slot *s = &slots->v[i];
+        if (!s->ptr)
+            continue;
+        if (write_mem_expect(s->ptr, &s->restore, sizeof(s->restore),
+                &installed))
+            s->ptr = 0;
+        else
+            ok = false;
+    }
+    return ok;
 }
 
 /* Fills in what each slot must hold after unhook. Returns the original to
@@ -543,6 +552,7 @@ static plthook_handle *install_locked(const gpwn_slots *slots, void *fake)
         goto fail;
     }
     reg->h = handle;
+    reg->slots = *slots;
     reg->next = plt_active;
     plt_active = reg;
     return handle;
@@ -601,23 +611,8 @@ GPWNAPI bool rm_hook_plt_ex(plthook_handle *handle)
     if (!handle)
         return false;
     pthread_mutex_lock(&plt_mtx);
-    if (!reg_valid(handle)) {
-        pthread_mutex_unlock(&plt_mtx);
-        return false;
-    }
-    bool ok = true;
-    if (handle->addr) {
-        if (restore_slot(handle->addr, handle->original, handle->installed))
-            handle->addr = 0;
-        else
-            ok = false;
-    }
-    if (handle->addr2) {
-        if (restore_slot(handle->addr2, handle->original2, handle->installed))
-            handle->addr2 = 0;
-        else
-            ok = false;
-    }
+    plt_reg *reg = reg_find(handle);
+    bool ok = reg && restore_slots(&reg->slots, handle->installed);
     if (ok) {
         reg_drop(handle);
         free(handle);

@@ -19,7 +19,7 @@ extern "C" {
 #endif
 
 typedef struct {
-    void **addr;      // GOT slot that was rewritten
+    void **addr;      // first GOT slot that was rewritten
     void *original;   // callable previous function, not the lazy resolver
     void **addr2;     // optional second slot (JMPREL + GLOB_DAT)
     void *original2;  // saved value of addr2
@@ -30,7 +30,7 @@ GPWNAPI plthook_handle *hook_plt(
     const char *libname, const char *symname,
     void *fake, void **original
 );
-// restore both slots; false leaves the handle live so the caller can retry
+// restore every slot; false leaves the handle live so the caller can retry
 GPWNAPI bool rm_hook_plt_ex(plthook_handle *handle);
 GPWNAPI void rm_hook_plt(plthook_handle *handle);
 

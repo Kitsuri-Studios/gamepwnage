@@ -23,6 +23,7 @@
 #include "multihook.h"
 #include "reloc.h"
 #include "hook_shell.h"
+#include "steal_check.h"
 
 #if defined(GPWN_ARCH_ARM)
 #include "armhook.h"
@@ -241,6 +242,49 @@ static bool morig_build(void *page, uintptr_t site, const uint8_t *bytes,
 #endif
 }
 
+#if defined(GPWN_ARCH_ARM)
+enum { ARM_NEAR_SHELL_LEN = 4 };
+
+static size_t arm_far_shell_len(const gpwn_site *s)
+{
+    return s->is_thumb && ((uintptr_t)s->site & 2) ? 10 : 8;
+}
+
+static bool arm_near_reaches(const gpwn_site *s, const void *dst)
+{
+    int32_t range = s->is_thumb ? 1 << 24 : 1 << 25;
+    int32_t distance = (int32_t)((uintptr_t)dst - (uintptr_t)s->site);
+    return distance >= -range + 8 && distance < range;
+}
+
+/* b.w dst or b dst, padded with nops */
+static bool arm_write_near_shell(const gpwn_site *s, const void *dst)
+{
+    static const uint16_t thumb_nop = 0xbf00;
+    uint8_t shell[sizeof(s->backup)];
+    if (!arm_near_reaches(s, dst))
+        return false;
+    if (!s->is_thumb) {
+        uint32_t words = ((uint32_t)(uintptr_t)dst - (uint32_t)(uintptr_t)s->site
+            - 8) >> 2;
+        uint32_t b = 0xea000000u | (words & 0x00ffffffu);
+        return write_mem(s->site, &b, sizeof(b));
+    }
+    uint32_t imm = (uint32_t)(uintptr_t)dst - (uint32_t)(uintptr_t)s->site - 4;
+    uint32_t sign = (imm >> 24) & 1;
+    uint32_t j1 = ((imm >> 23) & 1) ^ sign ^ 1;
+    uint32_t j2 = ((imm >> 22) & 1) ^ sign ^ 1;
+    uint16_t b_w[2] = {
+        (uint16_t)(0xf000 | sign << 10 | ((imm >> 12) & 0x3ff)),
+        (uint16_t)(0x9000 | j1 << 13 | j2 << 11 | ((imm >> 1) & 0x7ff)),
+    };
+    memcpy(shell, b_w, sizeof(b_w));
+    for (size_t off = sizeof(b_w); off < s->leg; off += sizeof(thumb_nop))
+        memcpy(shell + off, &thumb_nop, sizeof(thumb_nop));
+    return write_mem(s->site, shell, s->leg);
+}
+#endif
+
 static bool site_patch(gpwn_site *s, void *dst)
 {
 #if defined(GPWN_ARCH_AARCH64)
@@ -248,6 +292,8 @@ static bool site_patch(gpwn_site *s, void *dst)
         return a64_write_nano_shell(s->site, dst);
     return a64_write_multi_shell(s->site, dst);
 #elif defined(GPWN_ARCH_ARM)
+    if (s->leg < arm_far_shell_len(s))
+        return arm_write_near_shell(s, dst);
     if (s->is_thumb)
         return thumb_detour((uintptr_t)s->site,
             (uintptr_t)GPWN_SET_THUMB(dst), s->leg) != 0;
@@ -518,7 +564,7 @@ static size_t site_steal_len(const gpwn_site *s, const uint8_t *code,
         return foreign_len;
     if (!s->is_thumb)
         return 8;
-    return thumb_steal_len(code, ((uintptr_t)s->site & 2) ? 10 : 8, cap);
+    return thumb_steal_len(code, arm_far_shell_len(s), cap);
 #else
     size_t len = foreign_len ? foreign_len
         : x86_steal_len(code, cap, X86_NEAR_SHELL_LEN);
@@ -527,6 +573,33 @@ static size_t site_steal_len(const gpwn_site *s, const uint8_t *code,
         return len;
     return x86_steal_len(code, cap, X86_FAR_SHELL_LEN);
 #endif
+}
+
+/* the usual shell, or the smallest one when that does not fit the function */
+static size_t fitting_steal_len(const gpwn_site *s, const uint8_t *code,
+    size_t cap)
+{
+    uintptr_t site = (uintptr_t)s->site;
+    size_t len = site_steal_len(s, code, cap, 0);
+#if defined(GPWN_ARCH_ARM)
+    gpwn_isa isa = s->is_thumb ? GPWN_ISA_THUMB : GPWN_ISA_ARM;
+#else
+    gpwn_isa isa = isa_host();
+#endif
+    if (!len || steal_fits(site, len, isa))
+        return len;
+#if defined(GPWN_ARCH_AARCH64)
+    len = A64_NANO_SHELL_LEN;
+    if (steal_fits(site, len, isa))
+        return len;
+#elif defined(GPWN_ARCH_ARM)
+    len = s->is_thumb ? thumb_steal_len(code, ARM_NEAR_SHELL_LEN, cap)
+        : ARM_NEAR_SHELL_LEN;
+    if (len && arm_near_reaches(s, s->disp_page) && steal_fits(site, len, isa))
+        return len;
+#endif
+    GPWN_LOG("multi_hook() failed: no jump fits the function at %p\n", s->site);
+    return 0;
 }
 
 static hook_handle *create_site_locked(void *site, int is_thumb, void *fake,
@@ -550,7 +623,8 @@ static hook_handle *create_site_locked(void *site, int is_thumb, void *fake,
     size_t foreign_len = 0;
     bool is_foreign = sniff_prev(code, (uintptr_t)site, is_thumb, &foreign,
         &foreign_len);
-    s->leg = site_steal_len(s, code, sizeof(code), foreign_len);
+    s->leg = is_foreign ? site_steal_len(s, code, sizeof(code), foreign_len)
+        : fitting_steal_len(s, code, sizeof(code));
     if (!s->leg)
         goto fail;
     memcpy(s->backup, code, s->leg);

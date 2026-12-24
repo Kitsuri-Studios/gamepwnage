@@ -64,6 +64,7 @@ set(GAMEPWNAGE_SOURCES
     src/bknd/vftable.c
     src/bknd/multihook.c
     src/bknd/signal_hook.c
+    src/bknd/steal_check.c
     src/bknd/crash.c
     src/bknd/backtrace.c
     src/bknd/xref.c

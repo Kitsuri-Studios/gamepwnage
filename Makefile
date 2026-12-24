@@ -40,6 +40,7 @@ SRCS := \
 	src/bknd/plthook.c \
 	src/bknd/proc.c \
 	src/bknd/signal_hook.c \
+	src/bknd/steal_check.c \
 	src/bknd/vftable.c \
 	src/bknd/xref.c \
 	src/arch/decode_host.c \

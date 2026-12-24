@@ -58,6 +58,7 @@ typedef struct hook_handle {
 #endif
 
 
+// NULL when no jump fits, such as in a function shorter than the jump
 GPWNAPI hook_handle* hook_addr(void *address, void *fake, void **original_func, int flags);
 GPWNAPI bool rm_hook(hook_handle *handle);
 

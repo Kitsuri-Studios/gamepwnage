@@ -21,6 +21,7 @@
 #include "inlinehook.h"
 #include "multihook.h"
 #include "hook_shell.h"
+#include "steal_check.h"
 
 #if defined(__aarch64__)
 #include "armhook.h"
@@ -203,11 +204,14 @@ static void *install(hook_handle *handle, int flags)
         keep_stolen(handle, code, A64_NANO_SHELL_LEN);
         return install_nano(handle);
     }
-    if ((allowed & GPWN_AARCH64_MICROHOOK) && is_within(delta, 32)) {
+    uintptr_t site = (uintptr_t)handle->address;
+    if ((allowed & GPWN_AARCH64_MICROHOOK) && is_within(delta, 32)
+        && steal_fits(site, A64_MICRO_SHELL_LEN, GPWN_ISA_AARCH64)) {
         keep_stolen(handle, code, A64_MICRO_SHELL_LEN);
         return install_micro(handle);
     }
-    if (allowed & GPWN_AARCH64_LEGACYHOOK) {
+    if ((allowed & GPWN_AARCH64_LEGACYHOOK)
+        && steal_fits(site, A64_LEGACY_SHELL_LEN, GPWN_ISA_AARCH64)) {
         keep_stolen(handle, code, A64_LEGACY_SHELL_LEN);
         return install_legacy(handle);
     }

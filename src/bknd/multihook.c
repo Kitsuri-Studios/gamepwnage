@@ -9,13 +9,11 @@
 
 #include "platform.h"
 
-#include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
-#include <errno.h>
 #include <pthread.h>
 #include <sys/mman.h>
 
@@ -23,26 +21,24 @@
 #include "proc.h"
 #include "inlinehook.h"
 #include "multihook.h"
-#include "platform.h"
+#include "reloc.h"
+#include "hook_shell.h"
 
-#if defined(__arm__) || defined(__aarch64__)
+#if defined(GPWN_ARCH_ARM)
 #include "armhook.h"
-#include "reloc.h"
 #endif
 
-#if defined(__x86_64__) || defined(__amd64__) || defined(__i386__) || defined(__x86__)
+#if defined(GPWN_ARCH_X64) || defined(GPWN_ARCH_X86)
+#define GPWN_X86_FAMILY 1
 #include "hook86.h"
-#include "reloc.h"
-#if defined(__x86_64__) || defined(__amd64__)
-#define GPWN_X86_64BIT 1
+
+enum { X86_NEAR_SHELL_LEN = 5 };
+#if defined(GPWN_ARCH_X64)
+enum { X86_IS_64 = 1, X86_FAR_SHELL_LEN = 14 }; // jmp [rip+0]; .quad dst
 #else
-#define GPWN_X86_64BIT 0
+enum { X86_IS_64 = 0, X86_FAR_SHELL_LEN = 6 }; // push dst; ret
 #endif
 #endif
-
-#if defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || \
-    defined(__amd64__) || defined(__i386__) || defined(__x86__)
-
 
 typedef struct gpwn_site {
     void *site;
@@ -59,14 +55,6 @@ typedef struct gpwn_site {
 
 static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
 static gpwn_site *sites = 0;
-
-static void unmap_page(void *p, size_t page)
-{
-    if (!p)
-        return;
-    munmap(p, page);
-    proc_maps_forget((uintptr_t)p, page);
-}
 
 typedef struct multi_live {
     hook_handle *h;
@@ -126,141 +114,93 @@ static void handle_retire(hook_handle *h)
     free(old);
 }
 
-static size_t site_leg(void *site, int is_thumb)
+/* sniff_prev: target and length of a hook shell someone else left at site */
+#if defined(GPWN_ARCH_AARCH64)
+static bool sniff_prev(const uint8_t *b, uintptr_t site, int is_thumb,
+    uintptr_t *prev, size_t *shell_len)
 {
-    // how many bytes the shared site shell needs on this arch
-#if defined(__aarch64__)
-    (void)site;
     (void)is_thumb;
-
-    return 16;
-#elif defined(__x86_64__) || defined(__amd64__) || defined(__i386__) || defined(__x86__)
-    (void)site;
-    (void)is_thumb;
-    return 5;
-#else
-    if (!is_thumb)
-        return 8;
-    return ((uintptr_t)site & 2) ? 10 : 8;
-#endif
+    return a64_read_shell(b, site, prev, shell_len);
 }
-
-
-static int sniff_prev(const uint8_t *b, uintptr_t site, int is_thumb,
-    uintptr_t *prev, size_t *slen)
+#elif defined(GPWN_ARCH_ARM)
+static bool sniff_prev(const uint8_t *b, uintptr_t site, int is_thumb,
+    uintptr_t *prev, size_t *shell_len)
 {
-    // detect existing hook shell and recover previous target
-#if defined(__aarch64__)
-    const uint32_t *w = (const uint32_t *)b;
+    static const uint8_t ldr_pc_a32[4] = { 0x04, 0xf0, 0x1f, 0xe5 };
+    static const uint8_t ldr_pc_thumb[4] = { 0xdf, 0xf8, 0x00, 0xf0 };
+    // the thumb shell starts with a nop when the site is not word aligned
+    size_t off = is_thumb && (site & 2) ? 2 : 0;
+    if (memcmp(b + off, is_thumb ? ldr_pc_thumb : ldr_pc_a32, 4) != 0)
+        return false;
+    memcpy(prev, b + off + 4, sizeof(*prev));
+    *shell_len = off + 8;
+    return true;
+}
+#else
+static bool sniff_prev(const uint8_t *b, uintptr_t site, int is_thumb,
+    uintptr_t *prev, size_t *shell_len)
+{
     (void)is_thumb;
-    (void)slen;
-
-    if (w[0] == 0x58000051u && w[1] == 0xd61f0220u) {
-        uint64_t t;
-        memcpy(&t, b + 8, 8);
-        *prev = (uintptr_t)t;
-        return 1;
-    }
-
-    if (w[0] == 0x10000071u && w[1] == 0xf9400231u && w[2] == 0xd61f0220u) {
-        uint64_t t;
-        memcpy(&t, b + 12, 8);
-        *prev = (uintptr_t)t;
-        return 1;
-    }
-
-    if ((w[0] & 0x9F00001Fu) == 0x90000011u && w[1] == 0xf9400231u
-        && w[2] == 0xd61f0220u) {
-        uint32_t insn = w[0];
-        int64_t pageoff = (((insn >> 5) & 0x7FFFF) << 2) | ((insn >> 29) & 3);
-        if (pageoff & (1ll << 20))
-            pageoff |= ~((1ll << 21) - 1);
-        uintptr_t page = (site & ~((uintptr_t)0xfff)) + (uintptr_t)(pageoff << 12);
-        *prev = *(const uintptr_t *)page;
-        return 1;
-    }
-
-    return 0;
-#elif defined(__x86_64__) || defined(__amd64__) || defined(__i386__) || defined(__x86__)
-    (void)is_thumb;
-
     if (b[0] == 0xE9) {
-        int32_t r;
-        memcpy(&r, b + 1, 4);
-        *prev = site + 5 + (int64_t)r;
-        if (slen)
-            *slen = 5;
-        return 1;
+        int32_t rel;
+        memcpy(&rel, b + 1, 4);
+        *prev = site + 5 + (int64_t)rel;
+        *shell_len = 5;
+        return true;
     }
-
     if (b[0] == 0xFF && b[1] == 0x25) {
         int32_t disp;
         memcpy(&disp, b + 2, 4);
-#if defined(__i386__) || defined(__x86__)
-        // ia32: FF 25 is jmp [abs32]
-        uintptr_t slot = (uintptr_t)(uint32_t)disp;
-#else
-        uintptr_t slot = site + 6 + (int64_t)disp;
-#endif
-        uintptr_t t = 0;
-        if (!read_mem(&t, (void *)slot, sizeof(t)))
-            return 0;
-        *prev = t;
-        if (slen)
-            *slen = 6;
-        return 1;
+        // the operand is absolute on ia32 and rip relative on x64
+        uintptr_t slot = X86_IS_64 ? site + 6 + (int64_t)disp
+            : (uintptr_t)(uint32_t)disp;
+        if (!read_mem(prev, (void *)slot, sizeof(*prev)))
+            return false;
+        *shell_len = 6;
+        return true;
     }
-
-    // push imm32; ret  i386 abs shell
-    if (b[0] == 0x68 && b[5] == 0xC3) {
-        uint32_t t;
-        memcpy(&t, b + 1, 4);
-        *prev = (uintptr_t)t;
-        if (slen)
-            *slen = 6;
-        return 1;
+    if (b[0] == 0x68 && b[5] == 0xC3) { // push imm32; ret
+        uint32_t target;
+        memcpy(&target, b + 1, 4);
+        *prev = (uintptr_t)target;
+        *shell_len = 6;
+        return true;
     }
-    return 0;
-#else
-    (void)slen;
-    if (!is_thumb) {
-        uint32_t w0, w1;
-        memcpy(&w0, b, 4);
-        memcpy(&w1, b + 4, 4);
-        if (w0 == 0xe51ff004u) {
-            *prev = (uintptr_t)w1;
-            return 1;
-        }
-        return 0;
-    }
-    {
-        size_t off = ((uintptr_t)site & 2) ? 2 : 0;
-        if (b[off] == 0xdf && b[off + 1] == 0xf8 && b[off + 2] == 0x00
-            && b[off + 3] == 0xf0) {
-            uint32_t t;
-            memcpy(&t, b + off + 4, 4);
-            *prev = (uintptr_t)t;
-            return 1;
-        }
-        return 0;
-    }
-#endif
+    return false;
 }
 
+/* whole instructions covering need bytes, 0 when code does not decode */
+static size_t x86_steal_len(const uint8_t *code, size_t cap, size_t need)
+{
+    size_t len = 0;
+    while (len < need) {
+        size_t l = x86_insn_len(code + len, cap - len, X86_IS_64);
+        if (!l || len + l > cap)
+            return 0;
+        len += l;
+    }
+    return len;
+}
+
+static bool x86_near_reaches(uintptr_t site, uintptr_t dst)
+{
+    int64_t rel = (int64_t)dst - ((int64_t)site + X86_NEAR_SHELL_LEN);
+    return rel >= INT32_MIN && rel <= INT32_MAX;
+}
+#endif
 
 static bool mjump_write(void *page, uintptr_t dst, int is_thumb)
 {
-    // absolute jump stub used between chained hooks
     uint8_t b[32];
     size_t len = 0;
-#if defined(__aarch64__)
+#if defined(GPWN_ARCH_AARCH64)
     (void)is_thumb;
     if (!reloc_aarch64_emit_jumpback(b, sizeof(b), &len, dst))
         return false;
-#elif defined(__arm__)
+#elif defined(GPWN_ARCH_ARM)
     if (!reloc_arm_emit_jumpback(b, sizeof(b), &len, dst, is_thumb))
         return false;
-#elif defined(__x86_64__) || defined(__amd64__) || defined(__i386__) || defined(__x86__)
+#else
     (void)is_thumb;
     len = x86_emit_abs_jump(b, dst);
     if (!len)
@@ -270,89 +210,58 @@ static bool mjump_write(void *page, uintptr_t dst, int is_thumb)
 }
 
 
+/* relocated stolen bytes, then a jump back behind them */
 static bool morig_build(void *page, uintptr_t site, const uint8_t *bytes,
     size_t len, int is_thumb)
 {
-    // relocate stolen original bytes and end with jump back
     uint8_t b[256];
-#if defined(__aarch64__)
-    gpwn_reloc_result rr;
+#if defined(GPWN_X86_FAMILY)
     (void)is_thumb;
-    if (!reloc_aarch64(site, bytes, len, b, sizeof(b), &rr))
-        return false;
-    if (rr.orig_size != len)
-        return false;
-    size_t t = rr.reloc_size;
-    if (!reloc_aarch64_emit_jumpback(b, sizeof(b), &t, site + rr.orig_size))
-        return false;
-    return write_mem(page, b, t);
-#elif defined(__arm__)
-    gpwn_reloc_result rr;
-    if (!reloc_arm(site, bytes, len, is_thumb, b, sizeof(b), &rr))
-        return false;
-    if (rr.orig_size != len)
-        return false;
-    size_t t = rr.reloc_size;
-    if (!reloc_arm_emit_jumpback(b, sizeof(b), &t,
-        site + rr.orig_size, is_thumb))
-        return false;
-    return write_mem(page, b, t);
-#elif defined(__x86_64__) || defined(__amd64__) || defined(__i386__) || defined(__x86__)
-    (void)is_thumb;
-    if (len + 16 > sizeof(b))
-        return false;
     memcpy(b, bytes, len);
-    if (!x86_reloc(b, (uintptr_t)page, bytes, site, len, GPWN_X86_64BIT))
+    if (!x86_reloc(b, (uintptr_t)page, bytes, site, len, X86_IS_64))
         return false;
-    size_t j = x86_emit_abs_jump(b + len, site + len);
-    if (!j)
-        return false;
-    return write_mem(page, b, len + j);
+    size_t jump_len = x86_emit_abs_jump(b + len, site + len);
+    return jump_len && write_mem(page, b, len + jump_len);
 #else
-    (void)page;
-    (void)site;
-    (void)bytes;
-    (void)len;
+    gpwn_reloc_result rr;
+#if defined(GPWN_ARCH_AARCH64)
     (void)is_thumb;
-    return false;
+    bool ok = reloc_aarch64(site, bytes, len, b, sizeof(b), &rr);
+#else
+    bool ok = reloc_arm(site, bytes, len, is_thumb, b, sizeof(b), &rr);
+#endif
+    if (!ok || rr.orig_size != len)
+        return false;
+    size_t total = rr.reloc_size;
+#if defined(GPWN_ARCH_AARCH64)
+    ok = reloc_aarch64_emit_jumpback(b, sizeof(b), &total, site + len);
+#else
+    ok = reloc_arm_emit_jumpback(b, sizeof(b), &total, site + len, is_thumb);
+#endif
+    return ok && write_mem(page, b, total);
 #endif
 }
 
 static bool site_patch(gpwn_site *s, void *dst)
 {
-    // install shared site shell pointing at dispatcher page
-#if defined(__aarch64__)
-    (void)s;
-
-    uint8_t b[16];
-    uint32_t w0 = 0x58000051u;
-    uint32_t w1 = 0xd61f0220u;
-    uint64_t t = (uint64_t)(uintptr_t)dst;
-    memcpy(b, &w0, 4);
-    memcpy(b + 4, &w1, 4);
-    memcpy(b + 8, &t, 8);
-    return write_mem(s->site, b, sizeof(b));
-#elif defined(__arm__)
+#if defined(GPWN_ARCH_AARCH64)
+    return a64_write_multi_shell(s->site, dst);
+#elif defined(GPWN_ARCH_ARM)
     if (s->is_thumb)
-
         return thumb_detour((uintptr_t)s->site,
             (uintptr_t)GPWN_SET_THUMB(dst), s->leg) != 0;
     return arm32_detour((uintptr_t)s->site, (uintptr_t)dst, s->leg) != 0;
-#elif defined(__x86_64__) || defined(__amd64__) || defined(__i386__) || defined(__x86__)
-
-    if (s->leg < 5 || s->leg > 32)
-        return false;
-    uint8_t b[32];
-    int64_t rel = (int64_t)(uintptr_t)dst - ((int64_t)(uintptr_t)s->site + 5);
-    if (rel >= INT32_MIN && rel <= INT32_MAX) {
+#else
+    uint8_t b[sizeof(s->backup)];
+    size_t n = X86_NEAR_SHELL_LEN;
+    if (x86_near_reaches((uintptr_t)s->site, (uintptr_t)dst)) {
+        int32_t rel = (int32_t)((intptr_t)dst - (intptr_t)s->site
+            - X86_NEAR_SHELL_LEN);
         b[0] = 0xE9;
-        int32_t r = (int32_t)rel;
-        memcpy(b + 1, &r, 4);
-        memset(b + 5, 0x90, s->leg - 5);
-        return write_mem(s->site, b, s->leg);
+        memcpy(b + 1, &rel, sizeof(rel));
+    } else {
+        n = x86_emit_abs_jump(b, (uintptr_t)dst);
     }
-    // far disp: abs shell (push/ret on ia32, FF25+ptr on x64)
-    size_t n = x86_emit_abs_jump(b, (uintptr_t)dst);
     if (!n || n > s->leg)
         return false;
     memset(b + n, 0x90, s->leg - n);
@@ -375,7 +284,6 @@ static gpwn_site *find_locked(void *site, int is_thumb)
     }
     return 0;
 }
-
 
 typedef struct {
     hook_handle *h;
@@ -477,6 +385,14 @@ out:
     return ok;
 }
 
+static void free_site(gpwn_site *s)
+{
+    size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+    free_hook_page(s->orig_page, ps);
+    free_hook_page(s->disp_page, ps);
+    free(s);
+}
+
 static bool drop_site_locked(gpwn_site *s)
 {
     if (!write_mem(s->site, s->backup, s->leg))
@@ -486,13 +402,206 @@ static bool drop_site_locked(gpwn_site *s)
         pp = &(*pp)->next;
     if (*pp)
         *pp = s->next;
-    size_t ps = (size_t)sysconf(_SC_PAGESIZE);
-    if (s->orig_page)
-        unmap_page(s->orig_page, ps);
-    if (s->disp_page)
-        unmap_page(s->disp_page, ps);
-    free(s);
+    free_site(s);
     return true;
+}
+
+static void chain_link(gpwn_site *s, hook_handle *h, hook_handle *prev,
+    hook_handle *next)
+{
+    if (prev)
+        prev->mnext = h;
+    else
+        s->head = h;
+    if (next)
+        next->mprev = h;
+    else
+        s->tail = h;
+    h->mprev = prev;
+    h->mnext = next;
+    s->count++;
+}
+
+static void chain_unlink(gpwn_site *s, hook_handle *h)
+{
+    if (h->mprev)
+        h->mprev->mnext = h->mnext;
+    else
+        s->head = h->mnext;
+    if (h->mnext)
+        h->mnext->mprev = h->mprev;
+    else
+        s->tail = h->mprev;
+    h->mprev = 0;
+    h->mnext = 0;
+    s->count--;
+}
+
+static int hook_flags(int is_thumb)
+{
+#if defined(GPWN_ARCH_AARCH64)
+    (void)is_thumb;
+    return GPWN_AARCH64_LEGACYHOOK;
+#elif defined(GPWN_ARCH_ARM)
+    return GPWN_ARM_LEGACYHOOK | (is_thumb ? GPWN_ARM_THUMB : 0);
+#else
+    (void)is_thumb;
+    return GPWN_X86_SHORTHOOK;
+#endif
+}
+
+/* registered as live and appended to the chain */
+static hook_handle *add_handle_locked(gpwn_site *s, void *fake,
+    void **original_func)
+{
+    hook_handle *h = calloc(1, sizeof(hook_handle));
+    if (!h || !live_register(h)) {
+        free(h);
+        return 0;
+    }
+    h->address = s->site;
+    h->fake = fake;
+    h->rbyte_len = s->leg;
+    memcpy(h->backup, s->backup, s->leg);
+    h->flags = hook_flags(s->is_thumb);
+    h->mchained = true;
+    h->menabled = true;
+    h->msite = s;
+    h->morig_slot = original_func;
+    chain_link(s, h, s->tail, 0);
+    return h;
+}
+
+static void discard_handle_locked(gpwn_site *s, hook_handle *h)
+{
+    chain_unlink(s, h);
+    live_unregister(h);
+    free_hook_page(h->mjump, (size_t)sysconf(_SC_PAGESIZE));
+    free(h);
+}
+
+static void *map_near_site(void *site)
+{
+    void *page = mmap_near(site, (size_t)sysconf(_SC_PAGESIZE),
+        PROT_READ | PROT_EXEC);
+    return page == MAP_FAILED ? 0 : page;
+}
+
+static hook_handle *append_hook_locked(gpwn_site *s, void *fake,
+    void **original_func)
+{
+    hook_handle *h = add_handle_locked(s, fake, original_func);
+    if (!h)
+        return 0;
+    h->mjump = map_near_site(s->site);
+    if (!h->mjump || !rebuild_locked(s)) {
+        discard_handle_locked(s, h);
+        return 0;
+    }
+    return h;
+}
+
+/* bytes to steal so the site shell fits, 0 when that is not possible */
+static size_t site_steal_len(const gpwn_site *s, const uint8_t *code,
+    size_t cap, size_t foreign_len)
+{
+#if defined(GPWN_ARCH_AARCH64)
+    (void)s;
+    (void)code;
+    (void)cap;
+    (void)foreign_len;
+    return A64_MULTI_SHELL_LEN;
+#elif defined(GPWN_ARCH_ARM)
+    if (foreign_len)
+        return foreign_len;
+    if (!s->is_thumb)
+        return 8;
+    return thumb_steal_len(code, ((uintptr_t)s->site & 2) ? 10 : 8, cap);
+#else
+    size_t len = foreign_len ? foreign_len
+        : x86_steal_len(code, cap, X86_NEAR_SHELL_LEN);
+    if (len >= X86_FAR_SHELL_LEN
+        || x86_near_reaches((uintptr_t)s->site, (uintptr_t)s->disp_page))
+        return len;
+    return x86_steal_len(code, cap, X86_FAR_SHELL_LEN);
+#endif
+}
+
+static hook_handle *create_site_locked(void *site, int is_thumb, void *fake,
+    void **original_func)
+{
+    uint8_t code[32];
+    if (!read_mem(code, site, sizeof(code)))
+        return 0;
+    gpwn_site *s = calloc(1, sizeof(gpwn_site));
+    if (!s)
+        return 0;
+    hook_handle *h = 0;
+    s->site = site;
+    s->is_thumb = is_thumb;
+    s->orig_page = map_near_site(site);
+    s->disp_page = map_near_site(site);
+    if (!s->orig_page || !s->disp_page)
+        goto fail;
+
+    uintptr_t foreign = 0;
+    size_t foreign_len = 0;
+    bool is_foreign = sniff_prev(code, (uintptr_t)site, is_thumb, &foreign,
+        &foreign_len);
+    s->leg = site_steal_len(s, code, sizeof(code), foreign_len);
+    if (!s->leg)
+        goto fail;
+    memcpy(s->backup, code, s->leg);
+
+    bool has_original = is_foreign
+        ? mjump_write(s->orig_page, (uintptr_t)pac_strip((void *)foreign),
+            is_thumb)
+        : morig_build(s->orig_page, (uintptr_t)site, code, s->leg, is_thumb);
+    if (!has_original)
+        goto fail;
+    h = add_handle_locked(s, fake, original_func);
+    if (!h)
+        goto fail;
+#if defined(GPWN_X86_FAMILY)
+    if (!x86_near_reaches((uintptr_t)site, (uintptr_t)s->disp_page))
+        h->flags = GPWN_X86_LONGHOOK;
+#endif
+    // dispatcher and site must both land before the caller can see a callable original
+    if (!mjump_write(s->disp_page, (uintptr_t)fake, is_thumb)
+        || !site_patch(s, s->disp_page)) {
+        write_mem(site, code, s->leg);
+        goto fail;
+    }
+    s->next = sites;
+    sites = s;
+    h->morig = page_entry(s, s->orig_page);
+    *original_func = h->morig;
+    return h;
+
+fail:
+    if (h)
+        discard_handle_locked(s, h);
+    free_site(s);
+    return 0;
+}
+
+static void *split_address(void *address, int *is_thumb)
+{
+    address = pac_strip(address);
+#if defined(GPWN_ARCH_ARM)
+    *is_thumb = GPWN_IS_THUMB_ADDR(address) ? 1 : 0;
+    return GPWN_STRIP_THUMB(address);
+#else
+    *is_thumb = 0;
+    return address;
+#endif
+}
+
+static gpwn_site *lookup_locked(void *address)
+{
+    int is_thumb;
+    void *site = split_address(address, &is_thumb);
+    return find_locked(site, is_thumb);
 }
 
 GPWNAPI bool multi_supported(void)
@@ -503,246 +612,17 @@ GPWNAPI bool multi_supported(void)
 GPWNAPI hook_handle *multi_hook(void *address, void *fake,
     void **original_func, int flags)
 {
+    (void)flags;
     if (!address || !fake || !original_func)
         return 0;
-    (void)flags;
-    address = pac_strip(address);
     fake = pac_strip(fake);
+    int is_thumb;
+    void *site = split_address(address, &is_thumb);
 
-    size_t ps = (size_t)sysconf(_SC_PAGESIZE);
     pthread_mutex_lock(&mtx);
-
-#if defined(__arm__)
-    int is_thumb = GPWN_IS_THUMB_ADDR(address) ? 1 : 0;
-    void *site = GPWN_STRIP_THUMB(address);
-#else
-    int is_thumb = 0;
-    void *site = address;
-#endif
-
     gpwn_site *s = find_locked(site, is_thumb);
-    if (s) {
-        // site already exists so append another hook into the chain
-        void *jump = mmap_near(site, ps, PROT_READ | PROT_EXEC);
-        if (jump == MAP_FAILED) {
-            pthread_mutex_unlock(&mtx);
-            return 0;
-        }
-        hook_handle *h = calloc(1, sizeof(hook_handle));
-        if (!h) {
-            unmap_page(jump, ps);
-            pthread_mutex_unlock(&mtx);
-            return 0;
-        }
-        h->address = site;
-        h->fake = fake;
-        h->rbyte_len = s->leg;
-        memcpy(h->backup, s->backup, s->leg > sizeof(h->backup) ? sizeof(h->backup) : s->leg);
-#if defined(__aarch64__)
-        h->flags = GPWN_AARCH64_LEGACYHOOK;
-#elif defined(__arm__)
-        h->flags = GPWN_ARM_LEGACYHOOK | (is_thumb ? GPWN_ARM_THUMB : 0);
-#elif defined(__x86_64__) || defined(__amd64__) || defined(__i386__) || defined(__x86__)
-        h->flags = GPWN_X86_SHORTHOOK;
-#endif
-        h->mchained = true;
-        h->menabled = true;
-        h->mjump = jump;
-        h->msite = (struct gpwn_site *)s;
-        h->morig_slot = original_func;
-
-        if (!live_register(h)) {
-            unmap_page(jump, ps);
-            free(h);
-            pthread_mutex_unlock(&mtx);
-            return 0;
-        }
-        h->mprev = s->tail;
-        if (s->tail)
-            s->tail->mnext = h;
-        else
-            s->head = h;
-        s->tail = h;
-        s->count++;
-        if (!rebuild_locked(s)) {
-            // rollback already restored the previous mapping; unlink the new link
-            s->tail = h->mprev;
-            if (h->mprev)
-                h->mprev->mnext = 0;
-            else
-                s->head = 0;
-            s->count--;
-            live_unregister(h);
-            unmap_page(jump, ps);
-            free(h);
-            pthread_mutex_unlock(&mtx);
-            return 0;
-        }
-        pthread_mutex_unlock(&mtx);
-        return h;
-    }
-
-    // first hook on this site so create shared pages and shell
-    uint8_t live[32];
-    if (!read_mem(live, site, sizeof(live))) {
-        pthread_mutex_unlock(&mtx);
-        return 0;
-    }
-    uintptr_t foreign = 0;
-    size_t shellen = 0;
-    int is_foreign = sniff_prev(live, (uintptr_t)site, is_thumb, &foreign, &shellen);
-    if (is_foreign)
-        foreign = (uintptr_t)pac_strip((void *)foreign);
-
-    size_t leg = site_leg(site, is_thumb);
-#if defined(__x86_64__) || defined(__amd64__) || defined(__i386__) || defined(__x86__)
-    if (is_foreign) {
-        leg = shellen ? shellen : 5;
-    } else {
-
-        size_t acc = 0;
-        while (acc < 5) {
-            size_t l = x86_insn_len(live + acc, sizeof(live) - acc, GPWN_X86_64BIT);
-            if (!l || acc + l > sizeof(live))
-                break;
-            acc += l;
-        }
-        if (acc < 5) {
-            pthread_mutex_unlock(&mtx);
-            return 0;
-        }
-        leg = acc;
-    }
-#elif defined(__arm__)
-    if (is_foreign) {
-        leg = shellen ? shellen : site_leg(site, is_thumb);
-    } else if (is_thumb) {
-        size_t need = ((uintptr_t)site & 2) ? 10 : 8;
-        leg = thumb_steal_len(live, need, sizeof(live));
-        if (!leg) {
-            pthread_mutex_unlock(&mtx);
-            return 0;
-        }
-    }
-#endif
-
-    void *opage = mmap_near(site, ps, PROT_READ | PROT_EXEC);
-    void *dpage = mmap_near(site, ps, PROT_READ | PROT_EXEC);
-    hook_handle *h = calloc(1, sizeof(hook_handle));
-    gpwn_site *ns = calloc(1, sizeof(gpwn_site));
-    if (opage == MAP_FAILED || dpage == MAP_FAILED || !h || !ns) {
-        if (opage != MAP_FAILED)
-            unmap_page(opage, ps);
-        if (dpage != MAP_FAILED)
-            unmap_page(dpage, ps);
-        free(h);
-        free(ns);
-        pthread_mutex_unlock(&mtx);
-        return 0;
-    }
-#if defined(__x86_64__) || defined(__amd64__) || defined(__i386__) || defined(__x86__)
-    int x86_far = 0;
-    {
-        int64_t dd = (int64_t)(uintptr_t)dpage - ((int64_t)(uintptr_t)site + 5);
-        if (dd < INT32_MIN || dd > INT32_MAX) {
-            x86_far = 1;
-#if defined(__x86_64__) || defined(__amd64__)
-            size_t need = 14;
-#else
-            size_t need = 6;
-#endif
-            if (leg < need) {
-                size_t acc = 0;
-                while (acc < need) {
-                    size_t l = x86_insn_len(live + acc, sizeof(live) - acc,
-                        GPWN_X86_64BIT);
-                    if (!l || acc + l > sizeof(live))
-                        break;
-                    acc += l;
-                }
-                if (acc < need) {
-                    unmap_page(opage, ps);
-                    unmap_page(dpage, ps);
-                    free(h);
-                    free(ns);
-                    pthread_mutex_unlock(&mtx);
-                    return 0;
-                }
-                leg = acc;
-            }
-        }
-    }
-#else
-    int x86_far = 0;
-    (void)x86_far;
-#endif
-    bool ok;
-    if (is_foreign)
-        ok = mjump_write(opage, foreign, is_thumb);
-    else
-        ok = morig_build(opage, (uintptr_t)site, live, leg, is_thumb);
-    if (!ok) {
-        unmap_page(opage, ps);
-        unmap_page(dpage, ps);
-        free(h);
-        free(ns);
-        pthread_mutex_unlock(&mtx);
-        return 0;
-    }
-    ns->site = site;
-    ns->is_thumb = is_thumb;
-    ns->leg = leg;
-    memcpy(ns->backup, live, leg);
-    ns->orig_page = opage;
-    ns->disp_page = dpage;
-    ns->head = ns->tail = h;
-    ns->count = 1;
-
-    h->address = site;
-    h->fake = fake;
-    h->rbyte_len = leg;
-    memcpy(h->backup, live, leg);
-#if defined(__aarch64__)
-    h->flags = GPWN_AARCH64_LEGACYHOOK;
-#elif defined(__arm__)
-    h->flags = GPWN_ARM_LEGACYHOOK | (is_thumb ? GPWN_ARM_THUMB : 0);
-#elif defined(__x86_64__) || defined(__amd64__) || defined(__i386__) || defined(__x86__)
-    h->flags = x86_far ? GPWN_X86_LONGHOOK : GPWN_X86_SHORTHOOK;
-#endif
-    h->mchained = true;
-    h->menabled = true;
-    h->mjump = 0;
-    h->msite = (struct gpwn_site *)ns;
-    h->morig_slot = original_func;
-
-    void *orig_entry = page_entry(ns, opage);
-
-    if (!live_register(h)) {
-        unmap_page(opage, ps);
-        unmap_page(dpage, ps);
-        free(h);
-        free(ns);
-        pthread_mutex_unlock(&mtx);
-        return 0;
-    }
-    ns->next = sites;
-    sites = ns;
-    // dispatcher and site must both land before the caller can see a callable original
-    if (!mjump_write(dpage, (uintptr_t)fake, is_thumb)
-        || !site_patch(ns, dpage)) {
-
-        sites = ns->next;
-        write_mem(site, live, leg);
-        live_unregister(h);
-        unmap_page(opage, ps);
-        unmap_page(dpage, ps);
-        free(h);
-        free(ns);
-        pthread_mutex_unlock(&mtx);
-        return 0;
-    }
-    *original_func = orig_entry;
-    h->morig = orig_entry;
+    hook_handle *h = s ? append_hook_locked(s, fake, original_func)
+        : create_site_locked(site, is_thumb, fake, original_func);
     pthread_mutex_unlock(&mtx);
     return h;
 }
@@ -751,56 +631,18 @@ static bool delete_locked(hook_handle *h)
 {
     if (!h || !live_valid(h) || !h->mchained || !h->msite)
         return false;
-    gpwn_site *s = (gpwn_site *)h->msite;
+    gpwn_site *s = h->msite;
     hook_handle *prev = h->mprev;
     hook_handle *next = h->mnext;
 
-    if (prev)
-        prev->mnext = next;
-    else
-        s->head = next;
-    if (next)
-        next->mprev = prev;
-    else
-        s->tail = prev;
-    h->mprev = 0;
-    h->mnext = 0;
-    s->count--;
-
-    if (!s->head) {
-        if (!drop_site_locked(s)) {
-            if (prev)
-                prev->mnext = h;
-            else
-                s->head = h;
-            if (next)
-                next->mprev = h;
-            else
-                s->tail = h;
-            h->mprev = prev;
-            h->mnext = next;
-            s->count++;
-            return false;
-        }
-    } else if (!rebuild_locked(s)) {
-        if (prev)
-            prev->mnext = h;
-        else
-            s->head = h;
-        if (next)
-            next->mprev = h;
-        else
-            s->tail = h;
-        h->mprev = prev;
-        h->mnext = next;
-        s->count++;
+    chain_unlink(s, h);
+    if (!(s->head ? rebuild_locked(s) : drop_site_locked(s))) {
+        chain_link(s, h, prev, next);
         return false;
     }
 
-    size_t ps = (size_t)sysconf(_SC_PAGESIZE);
     live_unregister(h);
-    if (h->mjump)
-        unmap_page(h->mjump, ps);
+    free_hook_page(h->mjump, (size_t)sysconf(_SC_PAGESIZE));
     handle_retire(h);
     return true;
 }
@@ -815,94 +657,67 @@ GPWNAPI bool multi_delete(hook_handle *h)
     return r;
 }
 
-GPWNAPI bool multi_enable(hook_handle *h)
+static bool set_enabled(hook_handle *h, bool enabled)
 {
-    if (!h)
-        return false;
     pthread_mutex_lock(&mtx);
-    if (!live_valid(h) || !h->msite) {
-        pthread_mutex_unlock(&mtx);
-        return false;
-    }
-    bool prev = h->menabled;
-    if (!prev) {
-        h->menabled = true;
-        if (!rebuild_locked((gpwn_site *)h->msite)) {
-            h->menabled = prev;
-            pthread_mutex_unlock(&mtx);
-            return false;
-        }
+    bool ok = live_valid(h) && h->msite;
+    if (ok && h->menabled != enabled) {
+        h->menabled = enabled;
+        ok = rebuild_locked(h->msite);
+        if (!ok)
+            h->menabled = !enabled;
     }
     pthread_mutex_unlock(&mtx);
-    return true;
+    return ok;
+}
+
+GPWNAPI bool multi_enable(hook_handle *h)
+{
+    return h && set_enabled(h, true);
 }
 
 GPWNAPI bool multi_disable(hook_handle *h)
 {
-    if (!h)
-        return false;
-    pthread_mutex_lock(&mtx);
-    if (!live_valid(h) || !h->msite) {
-        pthread_mutex_unlock(&mtx);
-        return false;
-    }
-    bool prev = h->menabled;
-    if (prev) {
-        h->menabled = false;
-        if (!rebuild_locked((gpwn_site *)h->msite)) {
-            h->menabled = prev;
-            pthread_mutex_unlock(&mtx);
-            return false;
-        }
-    }
-    pthread_mutex_unlock(&mtx);
-    return true;
+    return h && set_enabled(h, false);
 }
 
-static gpwn_site *lookup_locked(void *address)
+static void set_all_enabled_locked(gpwn_site *s, bool enabled)
 {
-#if defined(__arm__)
-    int is_thumb = GPWN_IS_THUMB_ADDR(address) ? 1 : 0;
-    void *site = GPWN_STRIP_THUMB(pac_strip(address));
-#else
-    int is_thumb = 0;
-    void *site = pac_strip(address);
-#endif
-    return find_locked(site, is_thumb);
+    bool *old = malloc((size_t)s->count * sizeof(*old));
+    if (!old)
+        return;
+    size_t n = 0;
+    for (hook_handle *h = s->head; h; h = h->mnext) {
+        old[n++] = h->menabled;
+        h->menabled = enabled;
+    }
+    if (!rebuild_locked(s)) {
+        n = 0;
+        for (hook_handle *h = s->head; h; h = h->mnext)
+            h->menabled = old[n++];
+    }
+    free(old);
 }
 
-static void set_all_locked(void *address, bool enabled)
+static void set_all_enabled(void *address, bool enabled)
 {
     if (!address)
         return;
     pthread_mutex_lock(&mtx);
     gpwn_site *s = lookup_locked(address);
-    if (s && s->count) {
-        int n = s->count;
-        unsigned char *old = malloc((size_t)n);
-        size_t i = 0;
-        for (hook_handle *h = s->head; h && i < (size_t)n; h = h->mnext) {
-            old[i++] = h->menabled ? 1 : 0;
-            h->menabled = enabled;
-        }
-        if (!rebuild_locked(s)) {
-            i = 0;
-            for (hook_handle *h = s->head; h && i < (size_t)n; h = h->mnext)
-                h->menabled = old[i++] != 0;
-        }
-        free(old);
-    }
+    if (s)
+        set_all_enabled_locked(s, enabled);
     pthread_mutex_unlock(&mtx);
 }
 
 GPWNAPI void multi_enable_all(void *address)
 {
-    set_all_locked(address, true);
+    set_all_enabled(address, true);
 }
 
 GPWNAPI void multi_disable_all(void *address)
 {
-    set_all_locked(address, false);
+    set_all_enabled(address, false);
 }
 
 GPWNAPI void multi_delete_all(void *address)
@@ -930,7 +745,7 @@ GPWNAPI int multi_count(hook_handle *h)
         pthread_mutex_unlock(&mtx);
         return 0;
     }
-    gpwn_site *s = (gpwn_site *)h->msite;
+    gpwn_site *s = h->msite;
     int i = 1;
     int r = 0;
     for (hook_handle *it = s->head; it; it = it->mnext, i++) {
@@ -1029,7 +844,7 @@ GPWNAPI void *multi_old_func(hook_handle *h)
         pthread_mutex_unlock(&mtx);
         return 0;
     }
-    gpwn_site *s = (gpwn_site *)h->msite;
+    gpwn_site *s = h->msite;
     void *r = page_entry(s, s->orig_page);
     for (hook_handle *it = s->head; it && it != h; it = it->mnext) {
         if (it->menabled)
@@ -1048,8 +863,7 @@ GPWNAPI void *multi_orig_func(hook_handle *h)
         pthread_mutex_unlock(&mtx);
         return 0;
     }
-    void *r = page_entry((gpwn_site *)h->msite,
-        ((gpwn_site *)h->msite)->orig_page);
+    void *r = page_entry(h->msite, h->msite->orig_page);
     pthread_mutex_unlock(&mtx);
     return r;
 }
@@ -1063,125 +877,10 @@ GPWNAPI uint8_t *multi_backups(hook_handle *h, size_t *len)
         pthread_mutex_unlock(&mtx);
         return 0;
     }
-    gpwn_site *s = (gpwn_site *)h->msite;
+    gpwn_site *s = h->msite;
     if (len)
         *len = s->leg;
     uint8_t *r = s->backup;
     pthread_mutex_unlock(&mtx);
     return r;
 }
-
-#else
-
-GPWNAPI bool multi_supported(void)
-{
-    return false;
-}
-
-GPWNAPI hook_handle *multi_hook(void *address, void *fake,
-    void **original_func, int flags)
-{
-    (void)address;
-    (void)fake;
-    (void)original_func;
-    (void)flags;
-    return 0;
-}
-
-GPWNAPI bool multi_enable(hook_handle *h)
-{
-    (void)h;
-    return false;
-}
-
-GPWNAPI bool multi_disable(hook_handle *h)
-{
-    (void)h;
-    return false;
-}
-
-GPWNAPI bool multi_delete(hook_handle *h)
-{
-    (void)h;
-    return false;
-}
-
-GPWNAPI void multi_enable_all(void *address)
-{
-    (void)address;
-}
-
-GPWNAPI void multi_disable_all(void *address)
-{
-    (void)address;
-}
-
-GPWNAPI void multi_delete_all(void *address)
-{
-    (void)address;
-}
-
-GPWNAPI int multi_count(hook_handle *h)
-{
-    (void)h;
-    return 0;
-}
-
-GPWNAPI int multi_total(void *address)
-{
-    (void)address;
-    return 0;
-}
-
-GPWNAPI hook_handle *multi_last(void *address)
-{
-    (void)address;
-    return 0;
-}
-
-GPWNAPI hook_handle *multi_prev(hook_handle *h)
-{
-    (void)h;
-    return 0;
-}
-
-GPWNAPI hook_handle *multi_next(hook_handle *h)
-{
-    (void)h;
-    return 0;
-}
-
-GPWNAPI bool multi_is_live(hook_handle *h)
-{
-    (void)h;
-    return false;
-}
-
-GPWNAPI size_t multi_snapshot(void *address, hook_handle **out, size_t max)
-{
-    (void)address;
-    (void)out;
-    (void)max;
-    return 0;
-}
-
-GPWNAPI void *multi_old_func(hook_handle *h)
-{
-    (void)h;
-    return 0;
-}
-
-GPWNAPI void *multi_orig_func(hook_handle *h)
-{
-    (void)h;
-    return 0;
-}
-
-GPWNAPI uint8_t *multi_backups(hook_handle *h, size_t *len)
-{
-    (void)h;
-    (void)len;
-    return 0;
-}
-
-#endif

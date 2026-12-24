@@ -16,7 +16,9 @@ TEST_MAIN("hook86",
 
 #else
 
+#include "arch/x86_decode.h"
 #include "hook86.h"
+#include "inlinehook.h"
 #include "reloc.h"
 
 static int test_decode(void)
@@ -51,6 +53,126 @@ static int test_decode(void)
 	TEST_REQUIRE(!x86d_decode(0, 4, 1, &d)
 		&& !x86d_decode((uint8_t *)"\x90", 0, 1, &d), "x86 null passed");
 	TEST_REQUIRE(!x86d_decode(trunc, 3, 1, &d), "x86 trunc passed");
+	return 0;
+}
+
+/* lengths as objdump prints them */
+static int test_lengths(void)
+{
+	enum { X86 = 1, X64 = 2, BOTH = 3 };
+	static const struct {
+		const char *name;
+		uint8_t code[12];
+		size_t len;
+		int modes;
+	} cases[] = {
+		{ "je rel32", {0x0f, 0x84, 0x65, 0x1e, 0x07, 0x8c}, 6, BOTH },
+		{ "jg rel32 with a sib like byte", {0x0f, 0x8f, 0x04, 0x25, 0, 0}, 6,
+			BOTH },
+		{ "bswap eax", {0x0f, 0xc8, 0x84, 0x24}, 2, BOTH },
+		{ "push fs", {0x0f, 0xa0, 0x84, 0x24}, 2, BOTH },
+		{ "shld ebp, esp, cl", {0x0f, 0xa5, 0xe5, 0xc8}, 3, BOTH },
+		{ "shld edx, eax, 5", {0x0f, 0xa4, 0xc2, 0x05}, 4, BOTH },
+		{ "pshufd xmm0, xmm0, 0", {0x66, 0x0f, 0x70, 0xc0, 0}, 5, BOTH },
+		{ "cmpps xmm4, xmm6, 4", {0x0f, 0xc2, 0xe6, 0x04}, 4, BOTH },
+		{ "mov cr6, rbp", {0x0f, 0x22, 0x35, 0xed}, 3, BOTH },
+		{ "vmovss xmm0, [mem]", {0xc5, 0xfa, 0x10, 0x05, 0, 0, 0, 0}, 8,
+			BOTH },
+		{ "vzeroupper", {0xc5, 0xf8, 0x77, 0xc3}, 3, BOTH },
+		{ "vperm2f128", {0xc4, 0xe3, 0x7d, 0x06, 0xc1, 0x20}, 6, BOTH },
+		{ "vaddps zmm", {0x62, 0xf1, 0x7c, 0x48, 0x58, 0xc2}, 6, BOTH },
+		{ "les eax, [eax]", {0xc4, 0x00, 0x90}, 2, X86 },
+		{ "pusha", {0x60, 0x84, 0x24}, 1, X86 },
+		{ "mov eax, [bx+si+4]", {0x67, 0x8b, 0x40, 0x04}, 4, X86 },
+		{ "tls call", {0x66, 0x66, 0x48, 0xe8, 1, 2, 3, 4}, 8, X64 },
+		{ "xor rax, imm32", {0x66, 0x48, 0x35, 1, 2, 3, 4}, 7, X64 },
+		{ "mov eax, moffs with 67", {0x67, 0xa1, 1, 2, 3, 4}, 6, X64 },
+	};
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		for (int is_64 = 0; is_64 <= 1; is_64++) {
+			gpwn_x86_insn insn;
+			gpwn_x86d d;
+			size_t cap = sizeof(cases[i].code);
+
+			if (!(cases[i].modes & (is_64 ? X64 : X86)))
+				continue;
+			TEST_REQUIRE(x86d_decode(cases[i].code, cap, is_64, &d)
+				== cases[i].len, cases[i].name);
+			TEST_REQUIRE(x86_decode(cases[i].code, cap, is_64, &insn)
+				&& insn.len == cases[i].len, cases[i].name);
+			TEST_REQUIRE(!x86d_decode(cases[i].code, cases[i].len - 1,
+				is_64, &d), cases[i].name);
+		}
+	}
+	return 0;
+}
+
+static int (*original)(void);
+
+static int replacement(void)
+{
+	return original() + 100;
+}
+
+static int hook_and_compare(uint8_t *code, const char *name)
+{
+	int (*fn)(void) = (int (*)(void))code;
+	int want = fn();
+	hook_handle *h = hook_addr(code, (void *)replacement,
+		(void **)&original, 0);
+
+	TEST_REQUIRE(h != 0, name);
+	TEST_REQUIRE(original() == want, name);
+	TEST_REQUIRE(fn() == want + 100, name);
+	TEST_REQUIRE(rm_hook(h), name);
+	TEST_REQUIRE(fn() == want, name);
+	return 0;
+}
+
+static int test_hook_entry_forms(void)
+{
+	static const uint8_t return_42[] = {0xb8, 42, 0, 0, 0, 0xc3};
+	static const uint8_t return_7[] = {0xb8, 7, 0, 0, 0, 0xc3};
+	/* xor eax, eax sets ZF in every case, the taken branch goes to +0x40 */
+	static const struct {
+		const char *name;
+		uint8_t code[8];
+		size_t len;
+	} branches[] = {
+		{ "je rel8 taken", {0x31, 0xc0, 0x74, 0x3c}, 4 },
+		{ "jne rel8 not taken", {0x31, 0xc0, 0x75, 0x3c}, 4 },
+		{ "je rel32 taken", {0x31, 0xc0, 0x0f, 0x84, 0x38, 0, 0, 0}, 8 },
+		{ "jne rel32 not taken", {0x31, 0xc0, 0x0f, 0x85, 0x38, 0, 0, 0},
+			8 },
+		{ "two rel8", {0x31, 0xc0, 0x75, 0x3c, 0x74, 0x3a}, 6 },
+		{ "je rel8 inside the stolen bytes", {0x31, 0xc0, 0x74, 0x00}, 4 },
+	};
+	size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+	uint8_t *page = mmap(0, ps, PROT_READ | PROT_WRITE | PROT_EXEC,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	TEST_REQUIRE(page != MAP_FAILED, "entry forms mmap");
+	for (size_t i = 0; i < sizeof(branches) / sizeof(branches[0]); i++) {
+		memset(page, 0xcc, 128);
+		memcpy(page, branches[i].code, branches[i].len);
+		memcpy(page + branches[i].len, return_7, sizeof(return_7));
+		memcpy(page + 0x40, return_42, sizeof(return_42));
+		if (hook_and_compare(page, branches[i].name))
+			return 1;
+	}
+	if (__builtin_cpu_supports("avx")) {
+		static const uint8_t vmovd_ret[] = {0xc5, 0xf9, 0x7e, 0xc0, 0xc3};
+		uint8_t vmovss[8] = {0xc5, 0xfa, 0x10, 0x05};
+		uint32_t disp = sizeof(void *) == 8 ? 0x40 - sizeof(vmovss)
+			: (uint32_t)(uintptr_t)(page + 0x40);
+		memcpy(vmovss + 4, &disp, sizeof(disp));
+		memcpy(page, vmovss, sizeof(vmovss));
+		memcpy(page + sizeof(vmovss), vmovd_ret, sizeof(vmovd_ret));
+		if (hook_and_compare(page, "vmovss literal"))
+			return 1;
+	}
+	munmap(page, ps);
 	return 0;
 }
 
@@ -185,6 +307,8 @@ static int test_live_patch(void)
 
 TEST_MAIN("hook86",
 	TEST_CASE(test_decode),
+	TEST_CASE(test_lengths),
+	TEST_CASE(test_hook_entry_forms),
 	TEST_CASE(test_rip_out_of_range),
 	TEST_CASE(test_abs_and_reloc),
 	TEST_CASE(test_gotpc),

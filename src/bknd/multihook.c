@@ -31,6 +31,7 @@
 #if defined(GPWN_ARCH_X64) || defined(GPWN_ARCH_X86)
 #define GPWN_X86_FAMILY 1
 #include "hook86.h"
+#include "../arch/x86/original_x86.h"
 
 enum { X86_NEAR_SHELL_LEN = 5 };
 #if defined(GPWN_ARCH_X64)
@@ -217,11 +218,9 @@ static bool morig_build(void *page, uintptr_t site, const uint8_t *bytes,
     uint8_t b[256];
 #if defined(GPWN_X86_FAMILY)
     (void)is_thumb;
-    memcpy(b, bytes, len);
-    if (!x86_reloc(b, (uintptr_t)page, bytes, site, len, X86_IS_64))
-        return false;
-    size_t jump_len = x86_emit_abs_jump(b + len, site + len);
-    return jump_len && write_mem(page, b, len + jump_len);
+    size_t size = x86_build_original(b, sizeof(b), (uintptr_t)page, bytes,
+        site, len);
+    return size && write_mem(page, b, size);
 #else
     gpwn_reloc_result rr;
 #if defined(GPWN_ARCH_AARCH64)

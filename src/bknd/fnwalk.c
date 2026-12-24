@@ -21,6 +21,7 @@
 #include "arch/arm_decode.h"
 #include "arch/x86_prologue.h"
 #include "arch/x86_decode.h"
+#include "../arch/x86/insn_layout.h"
 
 static gpwn_isa isa_norm(gpwn_isa isa) {
     if (isa == GPWN_ISA_HOST)
@@ -34,6 +35,15 @@ static uintptr_t code_addr(const void *fn, gpwn_isa isa) {
     if (isa == GPWN_ISA_THUMB)
         p &= ~(uintptr_t)1;
     return p;
+}
+
+/* for searches that take no isa: only an arm fn ptr can carry the thumb bit */
+static const uint8_t *host_code_addr(const void *fn) {
+#if defined(__arm__)
+    return (const uint8_t *)code_addr(fn, GPWN_ISA_THUMB);
+#else
+    return fn;
+#endif
 }
 
 static size_t clamp(const void *fn, size_t want) {
@@ -121,6 +131,70 @@ static size_t code_step(gpwn_isa isa) {
     }
 }
 
+/* position of an entry instruction in an x86 prologue, 0 for anything else */
+static int x86_prologue_order(gpwn_x86_prol kind) {
+    switch (kind) {
+    case GPWN_X86_PROL_ENDBR64:
+    case GPWN_X86_PROL_ENDBR32:
+        return 1;
+    case GPWN_X86_PROL_CLASSIC:
+    case GPWN_X86_PROL_PUSH_RBP:
+        return 2;
+    case GPWN_X86_PROL_SUB_RSP:
+        return 3;
+    default:
+        return 0;
+    }
+}
+
+static size_t x86_prologue_run(const uint8_t *code, size_t avail, int is_64) {
+    size_t len = 0;
+    int last = 0;
+    while (len < avail) {
+        gpwn_x86_prol kind = x86_prol_kind(code + len, avail - len, is_64);
+        int order = x86_prologue_order(kind);
+        if (order <= last)
+            break;
+        last = order;
+        len += x86_prol_len(kind, is_64);
+    }
+    return len;
+}
+
+/* length of the prologue instructions that directly follow each other */
+static size_t prologue_run(const uint8_t *code, size_t avail, gpwn_isa isa) {
+    if (isa == GPWN_ISA_X64 || isa == GPWN_ISA_X86)
+        return x86_prologue_run(code, avail, isa == GPWN_ISA_X64);
+    size_t len = 0;
+    if (isa == GPWN_ISA_AARCH64) {
+        while (is_prol_a64(code + len, avail - len))
+            len += 4;
+    }
+    return len;
+}
+
+/* start of the prologue run that reaches at, which holds a prologue insn */
+static uintptr_t prologue_run_start(uintptr_t at, uintptr_t map_end,
+    gpwn_isa isa) {
+    enum { MAX_X86_RUN = 8, MAX_A64_RUN = 16, WINDOW = 48 };
+    int is_x86 = isa == GPWN_ISA_X64 || isa == GPWN_ISA_X86;
+    size_t max_run = is_x86 ? MAX_X86_RUN
+        : (isa == GPWN_ISA_AARCH64 ? MAX_A64_RUN : 0);
+    uintptr_t start = at;
+
+    for (size_t back = code_step(isa); back <= max_run; back += code_step(isa)) {
+        uintptr_t cand = at - back;
+        if (((cand ^ at) & ~(uintptr_t)0xfff) && get_map_end(cand) != map_end)
+            break;
+        size_t avail = back + WINDOW;
+        if (map_end && cand + avail > map_end)
+            avail = (size_t)(map_end - cand);
+        if (prologue_run((const uint8_t *)cand, avail, isa) > back)
+            start = cand;
+    }
+    return start;
+}
+
 GPWNAPI void *fn_start(const void *site, size_t max_back, gpwn_isa isa) {
     if (!site)
         return NULL;
@@ -148,7 +222,7 @@ GPWNAPI void *fn_start(const void *site, size_t max_back, gpwn_isa isa) {
         if (!avail)
             break;
         if (is_prologue((const void *)cand, avail, isa))
-            return (void *)cand;
+            return (void *)prologue_run_start(cand, map_end, isa);
     }
     return NULL;
 }
@@ -165,14 +239,9 @@ GPWNAPI void *fn_next(const void *fn, size_t max_fwd, gpwn_isa isa) {
     if (!max_fwd)
         return NULL;
     size_t step = code_step(isa);
-    size_t start = step;
-    if (isa == GPWN_ISA_X64 || isa == GPWN_ISA_X86) {
-        int is_64 = isa == GPWN_ISA_X64;
-        gpwn_x86_prol kind = x86_prol_kind(bp, max_fwd, is_64);
-        size_t prologue_len = x86_prol_len(kind, is_64);
-        if (prologue_len)
-            start = prologue_len;
-    }
+    size_t start = prologue_run(bp, max_fwd, isa);
+    if (!start)
+        start = step;
 
     for (size_t off = start; off < max_fwd; off += step) {
         const uint8_t *p = bp + off;
@@ -394,7 +463,9 @@ static void *nano_target_x86(const uint8_t *p, size_t max_len, int is_64) {
         int32_t disp;
         void *target;
         memcpy(&disp, p + off + 2, sizeof(disp));
-        uintptr_t slot = x86_rip_target((uintptr_t)(p + off), 6, disp);
+        // the operand is absolute on ia32 and rip relative on x64
+        uintptr_t slot = is_64 ? x86_rip_target((uintptr_t)(p + off), 6, disp)
+            : (uintptr_t)(uint32_t)disp;
         if (get_proc_mem(slot, &target, sizeof(target)))
             return target;
     }
@@ -424,15 +495,14 @@ GPWNAPI void *nano_target(const void *stub, size_t max_len, gpwn_isa isa) {
 
 GPWNAPI void *fn_find_bytes(const void *fn, size_t fn_len,
     const void *pat, size_t plen) {
-    return bytes_find((const void *)((uintptr_t)fn & ~(uintptr_t)1), fn_len, pat, plen,
-        NULL);
+    return bytes_find(host_code_addr(fn), fn_len, pat, plen, NULL);
 }
 
 GPWNAPI void *fn_find_u32_mask(const void *fn, size_t fn_len,
     uint32_t value, uint32_t mask) {
     if (!fn || fn_len < 4)
         return NULL;
-    const uint8_t *p = (const uint8_t *)((uintptr_t)fn & ~(uintptr_t)1);
+    const uint8_t *p = host_code_addr(fn);
     for (size_t off = 0; off + 4 <= fn_len; off++) {
         uint32_t w;
         memcpy(&w, p + off, 4);
@@ -523,8 +593,9 @@ static int a64_is_nop(uint32_t i) {
     return i == 0xd503201fu;
 }
 
+/* calls do not count, they usually go to the start of another function */
 static int a64_branch_target(uint32_t inst, uintptr_t pc, uintptr_t *target) {
-    if (a64_is_b(inst) || a64_is_bl(inst))
+    if (a64_is_b(inst))
         *target = a64_b_bl_target(inst, pc);
     else if (a64_is_b_cond(inst))
         *target = a64_b_cond_target(inst, pc);
@@ -596,13 +667,14 @@ static void *next_term_x86(const uint8_t *code, size_t len, int is_64) {
             off++;
             continue;
         }
-        if (insn.has_rel32 && (insn.is_jmp || insn.is_jcc || insn.is_call)
-            && !insn.is_indirect && ntargets < MAX_TARGETS)
+        if (insn.has_rel32 && !insn.is_call && ntargets < MAX_TARGETS)
             targets[ntargets++] = x86_rel_target((uintptr_t)code + off,
                 insn.len, insn.rel32);
+        x86_layout layout;
+        int is_ret = x86_read_layout(code + off, insn.len, is_64, &layout)
+            && x86_is_ret(&layout);
+        int is_direct_jmp = insn.is_jmp && !insn.is_indirect;
         off += insn.len;
-        int is_ret = insn.opcode == 0xc3 || insn.opcode == 0xc2;
-        int is_direct_jmp = insn.is_jmp && !insn.is_jcc && !insn.is_indirect;
         if ((is_ret || is_direct_jmp) && off < len
             && !contains_addr(targets, ntargets, (uintptr_t)code + off))
             return (void *)(code + off);
@@ -672,7 +744,7 @@ GPWNAPI void *fn_find_mask(const void *fn, size_t fn_len,
     const void *pat, const void *mask, size_t plen) {
     if (!fn || !pat || !mask || !plen || fn_len < plen)
         return NULL;
-    const uint8_t *code = (const uint8_t *)((uintptr_t)fn & ~(uintptr_t)1);
+    const uint8_t *code = host_code_addr(fn);
     for (size_t i = 0; i + plen <= fn_len; i++) {
         if (bytes_match(code + i, pat, mask, plen))
             return (void *)(code + i);

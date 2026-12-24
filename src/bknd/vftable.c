@@ -25,7 +25,7 @@
 #include "dynlib.h"
 #include "mem.h"
 #include "proc.h"
-#include "platform.h"
+#include "proc_maps.h"
 
 typedef struct {
     uintptr_t start;
@@ -327,34 +327,6 @@ typedef struct {
     unsigned int n;
 } vt_mapset;
 
-static int vt_maps_load(const char *lib, vt_mapset *m)
-{
-    m->v = 0;
-    m->n = 0;
-    const char *want = (lib && *lib) ? lib : 0;
-    unsigned int n = get_proc_map_count(want);
-    if (!n)
-        return 0;
-    proc_map *v = calloc(n, sizeof(*v));
-    if (!v)
-        return 0;
-    n = get_proc_map(want, v, n);
-    if (!n) {
-        free(v);
-        return 0;
-    }
-    m->v = v;
-    m->n = n;
-    return 1;
-}
-
-static void vt_maps_free(vt_mapset *m)
-{
-    free(m->v);
-    m->v = 0;
-    m->n = 0;
-}
-
 static int vt_prot(const vt_mapset *m, uintptr_t addr) {
     for (unsigned int i = 0; i < m->n; i++) {
         if (addr >= m->v[i].start && addr < m->v[i].end)
@@ -430,6 +402,40 @@ static int vt_run(const vt_mapset *m, uintptr_t slot, gpwn_vt *out,
     return 1;
 }
 
+static size_t vt_add_unique(gpwn_vt *out, size_t n, const gpwn_vt *vt)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (out[i].head == vt->head && out[i].count == vt->count)
+            return n;
+    }
+    out[n] = *vt;
+    return n + 1;
+}
+
+static size_t vt_find_in_map(const vt_mapset *maps, const proc_map *m,
+    uintptr_t fn, gpwn_vt *out, size_t max, size_t n)
+{
+    // one read per block: a read per slot costs a syscall for every word.
+    // a block never exceeds a page, so an unreadable page hides nothing else.
+    uintptr_t words[4096 / sizeof(uintptr_t)];
+
+    for (uintptr_t block = m->start; block < m->end; block += sizeof(words)) {
+        if (!get_proc_mem(block, words, sizeof(words)))
+            continue;
+        for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+            gpwn_vt found;
+            if ((uintptr_t)pac_strip((void *)words[i]) != fn)
+                continue;
+            if (!vt_run(maps, block + i * sizeof(uintptr_t), &found, 0x4000))
+                continue;
+            n = vt_add_unique(out, n, &found);
+            if (n == max)
+                return n;
+        }
+    }
+    return n;
+}
+
 GPWNAPI int vt_find(uintptr_t fn, const char *lib,
     gpwn_vt *out, size_t max, size_t *nout) {
     if (nout)
@@ -439,41 +445,18 @@ GPWNAPI int vt_find(uintptr_t fn, const char *lib,
     fn = (uintptr_t)pac_strip((void *)fn);
 
     vt_mapset maps;
-    if (!vt_maps_load(lib, &maps))
+    maps.v = proc_maps_alloc(lib && *lib ? lib : NULL, &maps.n);
+    if (!maps.v)
         return -1;
 
     size_t n = 0;
-    for (unsigned int i = 0; i < maps.n; i++) {
-        proc_map *m = &maps.v[i];
-        if (m->prot & PROT_EXEC)
-            continue;
-        if (!(m->prot & PROT_READ))
-            continue;
-
-        for (uintptr_t a = (m->start + 7u) & ~(uintptr_t)7u;
-             a + sizeof(uintptr_t) <= m->end; a += sizeof(uintptr_t)) {
-            if (vt_q(a) != fn)
-                continue;
-            gpwn_vt one;
-            if (!vt_run(&maps, a, &one, 0x4000))
-                continue;
-            int dup = 0;
-            for (size_t k = 0; k < n; k++) {
-                if (out[k].head == one.head && out[k].count == one.count) {
-                    dup = 1;
-                    break;
-                }
-            }
-            if (dup)
-                continue;
-            out[n++] = one;
-            if (n >= max)
-                goto done;
-        }
+    for (unsigned int i = 0; i < maps.n && n < max; i++) {
+        const proc_map *m = &maps.v[i];
+        if ((m->prot & PROT_READ) && !(m->prot & PROT_EXEC))
+            n = vt_find_in_map(&maps, m, fn, out, max, n);
     }
 
-done:
-    vt_maps_free(&maps);
+    free(maps.v);
     if (nout)
         *nout = n;
     return n ? 0 : -1;
@@ -483,7 +466,6 @@ done:
 typedef struct {
     uintptr_t fn;
     uintptr_t head;
-    size_t    count;
     uintptr_t buf[512];
     size_t    n;
 } gpwn_vt_cache_ent;
@@ -532,7 +514,6 @@ GPWNAPI size_t vt_slots(uintptr_t fn, const char *lib,
     gpwn_vt_cache_ent *e = &g_vt_cache[g_vt_cache_i++ % GPWN_VT_CACHE];
     e->fn = fn;
     e->head = tabs[0].head;
-    e->count = tabs[0].count;
     e->n = n;
     memcpy(e->buf, buf, n * sizeof(uintptr_t));
 

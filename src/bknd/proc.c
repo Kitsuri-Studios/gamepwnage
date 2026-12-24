@@ -355,6 +355,14 @@ GPWNAPI void proc_maps_forget(uintptr_t start, size_t len)
     g_pm_n -= keep - first;
 }
 
+int proc_map_at(uintptr_t addr, proc_map *out)
+{
+    const proc_map *m = find_map(addr);
+    if (m)
+        *out = *m;
+    return m != NULL;
+}
+
 GPWNAPI int get_prot(uintptr_t addr)
 {
     const proc_map *m = find_map(addr);

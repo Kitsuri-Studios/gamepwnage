@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include "fnwalk.h"
+#include "proc.h"
 #include "tester/suite.h"
 
 static int check_fn_span_missing(void)
@@ -36,6 +37,35 @@ static int check_fn_span_map_clamp(void)
 	span = fn_span(code, 1u << 20, GPWN_ISA_X64);
 	TEST_REQUIRE(span == 0, "fn_span clamped remainder");
 	munmap(p, (size_t)ps * 2);
+	return 0;
+}
+
+static int check_adr_back_map_start(void)
+{
+	static const gpwn_isa isas[] = {
+		GPWN_ISA_AARCH64, GPWN_ISA_ARM, GPWN_ISA_THUMB,
+	};
+	const uint32_t adr_x0_pc8 = 0x10000040u;
+	size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+	uintptr_t targets[4];
+	uint8_t *p = mmap(NULL, ps * 2, PROT_NONE,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	uint8_t *code = p + ps;
+
+	TEST_REQUIRE(p != MAP_FAILED, "mmap adr guard");
+	TEST_REQUIRE(mprotect(code, ps, PROT_READ | PROT_WRITE) == 0,
+		"mprotect adr page");
+	proc_maps_invalidate();
+	for (size_t i = 0; i < sizeof(isas) / sizeof(isas[0]); i++) {
+		TEST_REQUIRE(adr_back_n(code + 16, 0, isas[i], targets, 4, 0) == 0,
+			"adr_back_n hit in zeros");
+		TEST_REQUIRE(adr_back_n(code, 0, isas[i], targets, 4, 0) == 0,
+			"adr_back_n at the map start");
+	}
+	memcpy(code, &adr_x0_pc8, sizeof(adr_x0_pc8));
+	TEST_REQUIRE(adr_back_n(code + 16, 0, GPWN_ISA_AARCH64, targets, 4, 0) == 1
+		&& targets[0] == (uintptr_t)code + 8, "adr_back_n first word");
+	munmap(p, ps * 2);
 	return 0;
 }
 
@@ -111,6 +141,7 @@ static int check_pred_prologue_window(void)
 TEST_MAIN("fnwalk_extra",
 	TEST_CASE(check_fn_span_missing),
 	TEST_CASE(check_fn_span_map_clamp),
+	TEST_CASE(check_adr_back_map_start),
 	TEST_CASE(check_fn_span_boundary),
 	TEST_CASE(check_fn_next_thumb),
 	TEST_CASE(check_fn_find_u32_odd),

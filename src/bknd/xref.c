@@ -18,7 +18,7 @@
 #include <arm_neon.h>
 #endif
 
-#include "proc.h"
+#include "proc_maps.h"
 #include "xref.h"
 #include "extras.h"
 #include "fnwalk.h"
@@ -968,11 +968,11 @@ static void *found_adr(uintptr_t at, uintptr_t target, uintptr_t *out_tgt) {
 }
 
 static void *adr_back_words(uintptr_t site, size_t max_back,
-    int (*is_adr)(uint32_t), uintptr_t (*adr_target)(uint32_t, uintptr_t),
+    uintptr_t map_start, int (*is_adr)(uint32_t), uintptr_t (*adr_target)(uint32_t, uintptr_t),
     uintptr_t *out_tgt) {
     size_t n = max_back >= 4 ? max_back / 4 : 64;
     uintptr_t at = site & ~(uintptr_t)3;
-    while (n--) {
+    while (n-- && at - map_start >= 4) {
         uint32_t inst;
         at -= 4;
         memcpy(&inst, (const void *)at, 4);
@@ -983,18 +983,18 @@ static void *adr_back_words(uintptr_t site, size_t max_back,
 }
 
 static void *adr_back_thumb(uintptr_t site, size_t max_back,
-    uintptr_t *out_tgt) {
+    uintptr_t map_start, uintptr_t *out_tgt) {
     size_t n = max_back >= 2 ? max_back / 2 : 64;
     uintptr_t at = site & ~(uintptr_t)1;
-    while (n--) {
+    while (n-- && at - map_start >= 2) {
         uint16_t hw;
         uint16_t prev;
         at -= 2;
         memcpy(&hw, (const void *)at, 2);
         if (t16_is_adr(hw))
             return found_adr(at, t16_adr_target(hw, at), out_tgt);
-        if (at < 2)
-            continue;
+        if (at - map_start < 2)
+            break;
         memcpy(&prev, (const void *)(at - 2), 2);
         if (thumb_is32(prev) && t32_is_adr(prev, hw))
             return found_adr(at - 2, t32_adr_target(prev, hw, at - 2),
@@ -1010,16 +1010,18 @@ GPWNAPI void *adr_back(void *site, size_t max_back, gpwn_isa isa,
     if (isa == GPWN_ISA_HOST)
         isa = isa_host();
     size_t steps = max_back ? max_back : 256;
+    proc_map map;
+    uintptr_t map_start = proc_map_at((uintptr_t)site, &map) ? map.start : 0;
 
     switch (isa) {
     case GPWN_ISA_AARCH64:
-        return adr_back_words((uintptr_t)site, steps, a64_is_adr,
+        return adr_back_words((uintptr_t)site, steps, map_start, a64_is_adr,
             a64_adr_target, out_tgt);
     case GPWN_ISA_ARM:
-        return adr_back_words((uintptr_t)site, steps, a32_is_adr,
+        return adr_back_words((uintptr_t)site, steps, map_start, a32_is_adr,
             a32_adr_target, out_tgt);
     case GPWN_ISA_THUMB:
-        return adr_back_thumb((uintptr_t)site, steps, out_tgt);
+        return adr_back_thumb((uintptr_t)site, steps, map_start, out_tgt);
     default:
         return NULL;
     }

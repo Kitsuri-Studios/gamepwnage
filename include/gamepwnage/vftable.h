@@ -40,6 +40,7 @@ typedef struct {
 GPWNAPI int vt_find(uintptr_t fn, const char *lib,
     gpwn_vt *out, size_t max, size_t *nout);
 
+/* cached. before Android 11 call proc_maps_invalidate after a dlclose */
 GPWNAPI size_t vt_slots(uintptr_t fn, const char *lib,
     uintptr_t *out, size_t max);
 

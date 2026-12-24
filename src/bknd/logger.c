@@ -35,7 +35,6 @@ void gpwn_log(const char *fmt, ...) {
 	// GPWN_LOG is a no-op unless GPWN_LOGGING / GPWN_DEBUG / logger.h
 	va_list ap;
 	va_start(ap, fmt);
-	// prefer user file when set otherwise logcat or stderr
 	if(gpwn_flog) {
 		vfprintf(gpwn_flog, fmt, ap);
 	} else {

@@ -199,26 +199,20 @@ static int check_arm_branch_patch(void)
 	uint8_t out[64];
 	gpwn_reloc_result res;
 	uint32_t word0;
-	int32_t imm;
-	int32_t at;
+	uint32_t literal;
+	size_t at;
 
 	memset(out, 0, sizeof(out));
 	memset(&res, 0, sizeof(res));
 	TEST_REQUIRE(reloc_arm(0x1000, &code, 4, 0, out, sizeof(out), &res),
 		"arm branch reloc failed");
 	memcpy(&word0, out, 4);
-	imm = (int32_t)(word0 & 0x00ffffffu);
-	if (imm & 0x00800000)
-		imm |= ~0x00ffffff;
-	at = 2 + imm;
-	TEST_REQUIRE(at >= 0 && (size_t)(at + 1) <= sizeof(out) / 4,
-		"arm branch target out of range");
-	{
-		uint32_t target;
-		memcpy(&target, out + at * 4, 4);
-		TEST_REQUIRE((target & 0x0fff0000u) == 0x059f0000u,
-			"conditional branch skips the literal load");
-	}
+	TEST_REQUIRE((word0 & 0xfffff000u) == 0x059ff000u,
+		"conditional branch is not a conditional literal load");
+	at = 8 + (word0 & 0xfffu);
+	TEST_REQUIRE(at + 4 <= res.reloc_size, "arm branch literal out of range");
+	memcpy(&literal, out + at, 4);
+	TEST_REQUIRE(literal == 0x100cu, "arm branch loads the wrong literal");
 	return 0;
 }
 

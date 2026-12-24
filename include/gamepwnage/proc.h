@@ -27,7 +27,8 @@ typedef struct {
 
 GPWNAPI unsigned int get_proc_map_count(const char *module);
 GPWNAPI unsigned int get_proc_map(const char *module, proc_map *map_array, unsigned int max_map_count);
-/* cached maps for one module NULL = all */
+/* cached maps for one module NULL = all. proc_maps_invalidate frees them, so
+ * do not hold them while another thread may call it */
 GPWNAPI int get_lib_maps(const char *module, proc_map **out, unsigned int *nout);
 GPWNAPI void *get_module_addr(char *_module, char *_permissions);
 GPWNAPI int get_prot(uintptr_t addr);

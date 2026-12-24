@@ -89,7 +89,14 @@ static int check_lib(const char *so, int hidden)
 	}
 	TEST_REQUIRE(!get_vftable_ptr(so, "outer::Nope"), "names junk class");
 	TEST_REQUIRE(!get_vftable_ptr(so, ""), "names junk name");
+
+	uintptr_t method = (uintptr_t)inner[0];
+	uintptr_t slots[8];
+	TEST_REQUIRE(vt_slots(method, so, slots, 8) >= 1, "names slots");
 	dlclose(dl);
+	TEST_REQUIRE(!dlopen(so, RTLD_NOW | RTLD_NOLOAD), "names still loaded");
+	TEST_REQUIRE(vt_slots(method, so, slots, 8) == 0,
+		"slots outlived their library");
 	return 0;
 }
 

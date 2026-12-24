@@ -22,111 +22,64 @@
 
 #include "extras.h"
 
-typedef struct {
-    uint64_t w0, w1, w2;
-} gpwn_w24;
+enum {
+    RADIX_BITS = 11,
+    RADIX_BUCKETS = 1 << RADIX_BITS,
+    RADIX_PASSES = (64 + RADIX_BITS - 1) / RADIX_BITS,
+};
 
-/* xref row. plain move, same as the old in-file sort */
-static int radix_24(gpwn_w24 *a, size_t n) {
-    static const unsigned bits[6] = { 11, 11, 11, 11, 11, 9 };
-    gpwn_w24 *tmp;
-    gpwn_w24 *buf[2];
-    unsigned shift = 0;
-    int cur = 0;
-    tmp = (gpwn_w24 *)malloc(n * sizeof(gpwn_w24));
-    if (!tmp)
-        return 0;
-    buf[0] = a;
-    buf[1] = tmp;
-    for (int pass = 0; pass < 6; pass++) {
-        size_t count[2048];
-        unsigned nb = 1u << bits[pass];
-        unsigned mask = nb - 1u;
-        unsigned used = 0;
-        gpwn_w24 *src = buf[cur];
-        gpwn_w24 *dst = buf[cur ^ 1];
-        size_t sum = 0;
-        memset(count, 0, nb * sizeof(size_t));
-        for (size_t i = 0; i < n; i++)
-            count[(src[i].w0 >> shift) & mask]++;
-        for (unsigned b = 0; b < nb; b++) {
-            if (count[b])
-                used++;
-        }
-        if (used > 1) {
-            for (unsigned b = 0; b < nb; b++) {
-                size_t c = count[b];
-                count[b] = sum;
-                sum += c;
-            }
-            for (size_t i = 0; i < n; i++) {
-                unsigned b = (unsigned)((src[i].w0 >> shift) & mask);
-                dst[count[b]++] = src[i];
-            }
-            cur ^= 1;
-        }
-        shift += bits[pass];
-    }
-    if (cur == 1)
-        memcpy(a, tmp, n * sizeof(gpwn_w24));
-    free(tmp);
-    return 1;
+static inline uint64_t radix_key(const unsigned char *row, size_t key_off) {
+    uint64_t key;
+    memcpy(&key, row + key_off, sizeof(key));
+    return key;
+}
+
+static inline unsigned radix_digit(uint64_t key, unsigned pass) {
+    return (unsigned)(key >> (pass * RADIX_BITS)) & (RADIX_BUCKETS - 1u);
 }
 
 /* stride must be a constant or each row calls memcpy */
-static inline int radix_fixed(unsigned char *base, size_t n, size_t key_off,
-    size_t stride) __attribute__((always_inline));
-
-static inline int radix_fixed(unsigned char *base, size_t n, size_t key_off,
-    size_t stride) {
-    static const unsigned bits[6] = { 11, 11, 11, 11, 11, 9 };
-    unsigned char *tmp;
-    unsigned char *buf[2];
-    unsigned shift = 0;
-    int cur = 0;
-    tmp = (unsigned char *)malloc(n * stride);
-    if (!tmp)
+static inline __attribute__((always_inline)) int radix_fixed(
+    unsigned char *base, size_t n, size_t key_off, size_t stride) {
+    size_t (*count)[RADIX_BUCKETS] = calloc(RADIX_PASSES, sizeof(*count));
+    unsigned char *tmp = malloc(n * stride);
+    if (!count || !tmp) {
+        free(count);
+        free(tmp);
         return 0;
-    buf[0] = base;
-    buf[1] = tmp;
-    for (int pass = 0; pass < 6; pass++) {
-        size_t count[2048];
-        unsigned nb = 1u << bits[pass];
-        unsigned mask = nb - 1u;
-        unsigned used = 0;
-        unsigned char *src = buf[cur];
-        unsigned char *dst = buf[cur ^ 1];
-        size_t sum = 0;
-        memset(count, 0, nb * sizeof(size_t));
-        for (size_t i = 0; i < n; i++) {
-            uint64_t k;
-            memcpy(&k, src + i * stride + key_off, sizeof(k));
-            count[(k >> shift) & mask]++;
-        }
-        for (unsigned b = 0; b < nb; b++) {
-            if (count[b])
-                used++;
-        }
-        if (used > 1) {
-            for (unsigned b = 0; b < nb; b++) {
-                size_t c = count[b];
-                count[b] = sum;
-                sum += c;
-            }
-            for (size_t i = 0; i < n; i++) {
-                uint64_t k;
-                unsigned b;
-                memcpy(&k, src + i * stride + key_off, sizeof(k));
-                b = (unsigned)((k >> shift) & mask);
-                memcpy(dst + count[b] * stride, src + i * stride, stride);
-                count[b]++;
-            }
-            cur ^= 1;
-        }
-        shift += bits[pass];
     }
-    if (cur == 1)
-        memcpy(base, tmp, n * stride);
+    for (size_t i = 0; i < n; i++) {
+        uint64_t key = radix_key(base + i * stride, key_off);
+        for (unsigned pass = 0; pass < RADIX_PASSES; pass++)
+            count[pass][radix_digit(key, pass)]++;
+    }
+
+    unsigned char *src = base;
+    unsigned char *dst = tmp;
+    uint64_t any_key = radix_key(base, key_off);
+    for (unsigned pass = 0; pass < RADIX_PASSES; pass++) {
+        size_t *next = count[pass];
+        int all_same_digit = next[radix_digit(any_key, pass)] == n;
+        if (all_same_digit)
+            continue;
+        size_t sum = 0;
+        for (unsigned b = 0; b < RADIX_BUCKETS; b++) {
+            size_t in_bucket = next[b];
+            next[b] = sum;
+            sum += in_bucket;
+        }
+        for (size_t i = 0; i < n; i++) {
+            const unsigned char *row = src + i * stride;
+            size_t at = next[radix_digit(radix_key(row, key_off), pass)]++;
+            memcpy(dst + at * stride, row, stride);
+        }
+        unsigned char *sorted = dst;
+        dst = src;
+        src = sorted;
+    }
+    if (src != base)
+        memcpy(base, src, n * stride);
+    free(count);
     free(tmp);
     return 1;
 }
@@ -142,8 +95,6 @@ GPWNAPI int radix_u64(void *base, size_t n, size_t stride, size_t key_off) {
         return 0;
     if (stride == 16)
         return radix_fixed((unsigned char *)base, n, key_off, 16);
-    if (stride == 24 && key_off == 0)
-        return radix_24((gpwn_w24 *)base, n);
     if (stride == 24)
         return radix_fixed((unsigned char *)base, n, key_off, 24);
     if (stride == 32)

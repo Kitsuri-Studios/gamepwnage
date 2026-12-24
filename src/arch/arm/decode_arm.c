@@ -340,7 +340,7 @@ GPWNAPI int thumb_imm_load(const uint16_t *code, size_t max_bytes, uintptr_t pc,
         return 1;
     }
     /* mov.w rd,#imm plain imm8 form */
-    if ((hw1 & 0xfbf0u) == 0xf04fu) {
+    if ((hw1 & 0xfbefu) == 0xf04fu && (hw2 & 0x8000u) == 0) {
         rd = (hw2 >> 8) & 0xfu;
         imm8 = hw2 & 0xffu;
         /* i:imm3:imm8 with simple no-rotate encoding when i=imm3=0 */

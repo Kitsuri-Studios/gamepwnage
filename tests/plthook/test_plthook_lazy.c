@@ -40,7 +40,8 @@ static int write_text(const char *path, const char *text)
 static void cleanup_dir(const char *dir)
 {
 	static const char *names[] = {
-		"target.c", "lazy.c", "glob.c",
+		"target.c", "lazy.c", "glob.c", "versions.c", "caller.c",
+		"versions.map", "libversions.so", "libcaller.so",
 		"libtarget.so", "liblazy.so", "libglob.so"
 	};
 	char path[512];
@@ -228,6 +229,79 @@ static int test_stacked(void)
 	return 0;
 }
 
+static int write_file_in(const char *dir, const char *name, const char *text)
+{
+	char path[512];
+
+	return snprintf(path, sizeof(path), "%s/%s", dir, name) < (int)sizeof(path)
+		&& write_text(path, text);
+}
+
+/* one symbol name in three versions gives the caller three slots */
+static int build_versioned(const char *dir)
+{
+	static const char *versions =
+		"int ver_a(int x) { return x + 1; }\n"
+		"int ver_b(int x) { return x + 2; }\n"
+		"int ver_c(int x) { return x + 3; }\n"
+		"__asm__(\".symver ver_a,ver_fn@V1\");\n"
+		"__asm__(\".symver ver_b,ver_fn@V2\");\n"
+		"__asm__(\".symver ver_c,ver_fn@@V3\");\n";
+	static const char *map =
+		"V1 { global: ver_fn; };\nV2 { global: ver_fn; } V1;\n"
+		"V3 { global: ver_fn; } V2;\n";
+	static const char *caller =
+		"extern int use_a(int), use_b(int), use_c(int);\n"
+		"__asm__(\".symver use_a,ver_fn@V1\");\n"
+		"__asm__(\".symver use_b,ver_fn@V2\");\n"
+		"__asm__(\".symver use_c,ver_fn@V3\");\n"
+		"int call_versions(int x)\n"
+		"{ return use_a(x) * 10000 + use_b(x) * 100 + use_c(x); }\n";
+	char flags[600];
+
+	if (!write_file_in(dir, "versions.c", versions)
+		|| !write_file_in(dir, "versions.map", map)
+		|| !write_file_in(dir, "caller.c", caller)
+		|| !write_file_in(dir, "target.c", "int unused;\n"))
+		return 0;
+	snprintf(flags, sizeof(flags), "-Wl,--version-script='%s/versions.map'", dir);
+	return run_compiler(dir, "target", "")
+		&& run_compiler(dir, "versions", flags)
+		&& run_compiler(dir, "caller", "-Wl,--no-as-needed -l:libversions.so");
+}
+
+static int fake_versioned(int x)
+{
+	(void)x;
+	return 50;
+}
+
+static int test_unhook_restores_every_slot(void)
+{
+	char dir[] = "/tmp/gpwn-plt-ver-XXXXXX";
+	char so[512];
+	plthook_handle *h;
+	void *orig = 0;
+	void *dl;
+	int (*call)(int);
+
+	TEST_REQUIRE(mkdtemp(dir) != 0, "versions mkdtemp");
+	TEST_REQUIRE(build_versioned(dir), "versions build");
+	snprintf(so, sizeof(so), "%s/libcaller.so", dir);
+	dl = dlopen(so, RTLD_NOW | RTLD_LOCAL);
+	TEST_REQUIRE(dl != 0, "versions dlopen");
+	call = (int (*)(int))dlsym(dl, "call_versions");
+	TEST_REQUIRE(call && call(0) == 10203, "versions baseline");
+	h = hook_plt(so, "ver_fn", (void *)fake_versioned, &orig);
+	TEST_REQUIRE(h && orig, "versions hook");
+	TEST_REQUIRE(call(0) == 505050, "versions hooked");
+	TEST_REQUIRE(rm_hook_plt_ex(h), "versions unhook");
+	TEST_REQUIRE(call(0) == 10203, "a slot was left hooked");
+	dlclose(dl);
+	cleanup_dir(dir);
+	return 0;
+}
+
 static int test_guards(void)
 {
 	TEST_REQUIRE(!hook_plt("nope-lib-xyz", "nope-sym-xyz",
@@ -240,4 +314,5 @@ TEST_MAIN("plthook_lazy",
 	TEST_CASE(test_guards),
 	TEST_CASE(test_lazy_slot),
 	TEST_CASE(test_glob_dat),
-	TEST_CASE(test_stacked))
+	TEST_CASE(test_stacked),
+	TEST_CASE(test_unhook_restores_every_slot))

@@ -72,7 +72,6 @@ struct module_syms {
 
 
 GPWN_BKND uint32_t sysv_hash(const uint8_t *name) {
-	// Classic System V ELF hash used by DT_HASH buckets.
 	uint32_t h = 0, g;
 	while (*name) {
 		h = (h << 4) + *name++;
@@ -85,7 +84,6 @@ GPWN_BKND uint32_t sysv_hash(const uint8_t *name) {
 
 
 GPWN_BKND uint32_t gnu_hash(const uint8_t *name) {
-	// GNU hash used by DT_GNU_HASH lookups.
 	uint32_t h = 5381;
 	while (*name) {
 		h += (h << 5) + *name++;
@@ -427,6 +425,7 @@ struct lookup_ctx {
 	const struct find_lib_data *d;
 	const struct module_syms *s;
 	const char *name;
+	size_t name_len;
 	ElfW(Sym) *sym;
 	unsigned version;
 	int ambiguous;
@@ -436,8 +435,6 @@ struct lookup_ctx {
 static void consider(struct lookup_ctx *lk, uint32_t idx) {
 	const struct module_syms *s = lk->s;
 	ElfW(Sym) *sym;
-	uintptr_t a;
-	size_t max, n;
 	unsigned raw, ver;
 
 	if (idx >= s->sym_count)
@@ -447,17 +444,9 @@ static void consider(struct lookup_ctx *lk, uint32_t idx) {
 		return;
 	if ((size_t)sym->st_name >= s->str_max)
 		return;
-	a = (uintptr_t)s->strtab + (uintptr_t)sym->st_name;
-	if (a < lk->d->lo || a >= lk->d->hi)
+	if (lk->name_len >= s->str_max - (size_t)sym->st_name)
 		return;
-	max = s->str_max - (size_t)sym->st_name;
-	if (max > GPWN_MAX_STR)
-		max = GPWN_MAX_STR;
-	for (n = 0; n < max && ((const char *)a)[n]; n++)
-		;
-	if (n == max)
-		return;
-	if (strcmp((const char *)a, lk->name) != 0)
+	if (memcmp(s->strtab + sym->st_name, lk->name, lk->name_len + 1) != 0)
 		return;
 
 	raw = s->versym ? (unsigned)s->versym[idx] : 1u;
@@ -549,6 +538,7 @@ static ElfW(Sym) *lookup_symbol(const struct find_lib_data *d,
 	lk.d = d;
 	lk.s = s;
 	lk.name = name;
+	lk.name_len = strlen(name);
 
 	if (s->gnu_buckets)
 		scan_gnu(&lk);

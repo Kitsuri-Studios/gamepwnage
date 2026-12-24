@@ -17,6 +17,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
@@ -37,90 +38,107 @@ GPWNAPI void clear_cache(void *start, void *end)
 #endif
 }
 
-static int page_run(int *prot, size_t n, size_t i, int mask, int want)
-{
-    size_t j = i + 1;
-    int base = prot[i] & ~mask;
-
-    while (j < n && (prot[j] & ~mask) == base && (prot[j] & mask) != want)
-        j++;
-    return (int)j;
-}
-
 static long page_size_cached(void)
 {
-    static long page;
-    if (!page)
+    static atomic_long cached;
+    long page = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (!page) {
         page = sysconf(_SC_PAGESIZE);
+        atomic_store_explicit(&cached, page, memory_order_relaxed);
+    }
     return page;
+}
+
+enum { LOCAL_PAGES = 16 };
+
+typedef struct {
+    uintptr_t first;
+    size_t page_size;
+    size_t count;
+    int all_prot; // bits every page has
+    int any_prot; // bits at least one page has
+    int *prot;
+    int local[LOCAL_PAGES];
+} page_span;
+
+static void span_free(page_span *s)
+{
+    if (s->prot != s->local)
+        free(s->prot);
+}
+
+/* original protection of every page in [addr, addr + len) */
+static bool span_load(page_span *s, uintptr_t addr, size_t len)
+{
+    long page = page_size_cached();
+    if (page <= 0 || addr + len < addr)
+        return false;
+    s->page_size = (size_t)page;
+    s->first = addr & ~(s->page_size - 1);
+    s->count = (addr + len - 1 - s->first) / s->page_size + 1;
+    s->prot = s->count <= LOCAL_PAGES ? s->local
+        : malloc(s->count * sizeof(int));
+    if (!s->prot)
+        return false;
+    s->all_prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+    s->any_prot = 0;
+    for (size_t i = 0; i < s->count; i++) {
+        s->prot[i] = get_prot(s->first + i * s->page_size);
+        if (s->prot[i] < 0) {
+            span_free(s);
+            return false;
+        }
+        s->all_prot &= s->prot[i];
+        s->any_prot |= s->prot[i];
+    }
+    return true;
+}
+
+/* mprotect the pages that lack need, one call per run of equal protection */
+static bool span_protect(const page_span *s, int need, int extra)
+{
+    bool ok = true;
+    size_t end;
+    for (size_t i = 0; i < s->count; i = end) {
+        end = i + 1;
+        if (s->prot[i] & need)
+            continue;
+        while (end < s->count && s->prot[end] == s->prot[i])
+            end++;
+        if (mprotect((void *)(s->first + i * s->page_size),
+                (end - i) * s->page_size, s->prot[i] | extra) != 0)
+            ok = false;
+    }
+    return ok;
+}
+
+static bool span_copy(const page_span *s, int need, void *dest,
+    const void *src, size_t len)
+{
+    if (s->all_prot & need) {
+        memcpy(dest, src, len);
+        return true;
+    }
+    bool ok = span_protect(s, need, need);
+    if (ok)
+        memcpy(dest, src, len);
+    if (!span_protect(s, need, 0)) {
+        GPWN_LOG("restoring page protection failed at %p\n",
+            (void *)s->first);
+        ok = false;
+    }
+    return ok;
 }
 
 GPWNAPI bool write_mem(void *dest, void *src, size_t len)
 {
-    if (!dest || !src || !len)
+    page_span span;
+    if (!dest || !src || !len || !span_load(&span, (uintptr_t)dest, len))
         return false;
-    long page = page_size_cached();
-    if (page <= 0)
-        return false;
-    uintptr_t addr = (uintptr_t)dest;
-    uintptr_t end = addr + len;
-    if (end < addr)
-        return false;
-    uintptr_t first = addr & ~((uintptr_t)page - 1);
-    uintptr_t last = (end - 1) & ~((uintptr_t)page - 1);
-    size_t count = (size_t)((last - first) / (uintptr_t)page) + 1;
-    int local[16];
-    int *prot = count <= 16 ? local : malloc(count * sizeof(int));
-    bool ok = true;
-
-    if (!prot)
-        return false;
-    for (size_t i = 0; i < count; i++) {
-        prot[i] = get_prot(first + i * (uintptr_t)page);
-        if (prot[i] < 0) {
-            ok = false;
-            goto out;
-        }
-    }
-    for (size_t i = 0; i < count;) {
-        if (prot[i] & PROT_WRITE) {
-            i++;
-            continue;
-        }
-        int j = page_run(prot, count, i, PROT_WRITE, PROT_WRITE);
-        if (mprotect((void *)(first + i * (uintptr_t)page),
-                (size_t)(j - (int)i) * (uintptr_t)page,
-                prot[i] | PROT_WRITE) != 0) {
-            ok = false;
-            goto restore;
-        }
-        i = (size_t)j;
-    }
-    memcpy(dest, src, len);
-    for (size_t i = 0; i < count; i++) {
-        if (prot[i] & PROT_EXEC) {
-            clear_cache(dest, (uint8_t *)dest + len);
-            break;
-        }
-    }
-restore:
-    for (size_t i = 0; i < count;) {
-        if (prot[i] & PROT_WRITE) {
-            i++;
-            continue;
-        }
-        int j = page_run(prot, count, i, PROT_WRITE, PROT_WRITE);
-        if (mprotect((void *)(first + i * (uintptr_t)page),
-                (size_t)(j - (int)i) * (uintptr_t)page, prot[i]) != 0) {
-            GPWN_LOG("write_mem() warning at %p: restore failed\n",
-                (void *)addr);
-            ok = false;
-        }
-        i = (size_t)j;
-    }
-out:
-    if (prot != local)
-        free(prot);
+    bool ok = span_copy(&span, PROT_WRITE, dest, src, len);
+    if (span.any_prot & PROT_EXEC)
+        clear_cache(dest, (uint8_t *)dest + len);
+    span_free(&span);
     return ok;
 }
 
@@ -147,64 +165,11 @@ GPWNAPI bool write_mem_expect(void *dest, void *src, size_t len, const void *exp
 
 GPWNAPI bool read_mem(void *dest, void *src, size_t len)
 {
-    if (!dest || !src || !len)
+    page_span span;
+    if (!dest || !src || !len || !span_load(&span, (uintptr_t)src, len))
         return false;
-    long page = page_size_cached();
-    if (page <= 0)
-        return false;
-    uintptr_t addr = (uintptr_t)src;
-    uintptr_t end = addr + len;
-    if (end < addr)
-        return false;
-    uintptr_t first = addr & ~((uintptr_t)page - 1);
-    uintptr_t last = (end - 1) & ~((uintptr_t)page - 1);
-    size_t count = (size_t)((last - first) / (uintptr_t)page) + 1;
-    int local[16];
-    int *prot = count <= 16 ? local : malloc(count * sizeof(int));
-    bool ok = true;
-
-    if (!prot)
-        return false;
-    for (size_t i = 0; i < count; i++) {
-        prot[i] = get_prot(first + i * (uintptr_t)page);
-        if (prot[i] < 0) {
-            ok = false;
-            goto out;
-        }
-    }
-    for (size_t i = 0; i < count;) {
-        if (prot[i] & PROT_READ) {
-            i++;
-            continue;
-        }
-        int j = page_run(prot, count, i, PROT_READ, PROT_READ);
-        if (mprotect((void *)(first + i * (uintptr_t)page),
-                (size_t)(j - (int)i) * (uintptr_t)page,
-                prot[i] | PROT_READ) != 0) {
-            ok = false;
-            goto restore;
-        }
-        i = (size_t)j;
-    }
-    memcpy(dest, src, len);
-restore:
-    for (size_t i = 0; i < count;) {
-        if (prot[i] & PROT_READ) {
-            i++;
-            continue;
-        }
-        int j = page_run(prot, count, i, PROT_READ, PROT_READ);
-        if (mprotect((void *)(first + i * (uintptr_t)page),
-                (size_t)(j - (int)i) * (uintptr_t)page, prot[i]) != 0) {
-            GPWN_LOG("read_mem() warning at %p: restore failed\n",
-                (void *)addr);
-            ok = false;
-        }
-        i = (size_t)j;
-    }
-out:
-    if (prot != local)
-        free(prot);
+    bool ok = span_copy(&span, PROT_READ, dest, src, len);
+    span_free(&span);
     return ok;
 }
 

@@ -21,9 +21,12 @@
 #define A64_MAX_INSNS 64
 
 typedef struct {
-    uintptr_t src;
-    size_t rel;
-} a64_label;
+    uintptr_t src_vmaddr;
+    const uint8_t *src;
+    size_t len;      // stolen bytes, code and literals
+    size_t code_len; // the leading part of len that is code
+    size_t moved_to[A64_MAX_INSNS]; // output offset of each stolen insn
+} a64_stolen;
 
 static int32_t sx(int32_t v, int bits)
 {
@@ -112,9 +115,8 @@ static bool emit_ldr_abs_reload(uint8_t *out, size_t cap, size_t *len,
     unsigned rt, uint64_t addr, int kind)
 {
     // LDR abs address into a temp then LDR/LDRSW/LDR S/D/Q from that address
-    unsigned tmp = 17;
-    if (rt == 17 && kind <= 2)
-        tmp = 16;
+    int is_gpr = kind <= 2 && rt != 31;
+    unsigned tmp = is_gpr ? rt : 17;
     if (!emit_u32(out, cap, len, 0x58000000u | (tmp & 31u) | (2u << 5)))
         return false;
     if (!emit_u32(out, cap, len, 0x14000003u))
@@ -154,40 +156,49 @@ static bool fetch_bytes(uintptr_t addr, uintptr_t src_vmaddr,
     return read_mem(dst, (void *)addr, n);
 }
 
-static uintptr_t a64_label_target(uintptr_t dst, uintptr_t src_vmaddr,
-    uintptr_t out_base, const a64_label *labels, size_t nlabels)
+static bool is_stolen_insn(const a64_stolen *stolen, uintptr_t addr)
 {
-    size_t i;
+    return addr - stolen->src_vmaddr < stolen->code_len;
+}
 
-    if (dst < src_vmaddr)
-        return dst;
-    for (i = 0; i < nlabels; i++) {
-        if (labels[i].src == dst)
-            return out_base + labels[i].rel;
-    }
-    return dst;
+/* The branch insn with its offset field at shift redirected to the relocated
+ * copy of a stolen insn. It stays PC relative because the caller may copy the
+ * output elsewhere. */
+static bool emit_stolen_branch(uint8_t *out, size_t cap, size_t *len,
+    uint32_t inst, unsigned shift, unsigned bits, const a64_stolen *stolen,
+    uintptr_t dst)
+{
+    size_t to = stolen->moved_to[(dst - stolen->src_vmaddr) / 4];
+    uint32_t field = ((1u << bits) - 1) << shift;
+    uint32_t words = (uint32_t)(((int64_t)to - (int64_t)*len) / 4);
+    return emit_u32(out, cap, len,
+        (inst & ~field) | ((words << shift) & field));
 }
 
 static bool a64_emit_one(uint8_t *out, size_t cap, size_t *len,
-    uintptr_t out_base, uintptr_t pc, uint32_t inst, uintptr_t src_vmaddr,
-    const uint8_t *s, size_t want_len, const a64_label *labels, size_t nlabels)
+    uintptr_t pc, uint32_t inst, const a64_stolen *stolen)
 {
+    uintptr_t src_vmaddr = stolen->src_vmaddr;
+    const uint8_t *s = stolen->src;
+    size_t want_len = stolen->len;
+
     // B / BL 26 bit signed word offset
     if ((inst & 0x7c000000u) == 0x14000000u) {
         int64_t imm = (int64_t)sx(inst & 0x03ffffff, 26) << 2;
         uintptr_t dst = pc + (uintptr_t)imm;
         int link = (inst & 0x80000000u) != 0;
-        dst = a64_label_target(dst, src_vmaddr, out_base, labels, nlabels);
+        if (is_stolen_insn(stolen, dst))
+            return emit_stolen_branch(out, cap, len, inst, 0, 26, stolen, dst);
         return emit_ldr64_br(out, cap, len, dst, link);
     }
 
-    // B.cond 19 bit signed offset
-    if ((inst & 0xff000010u) == 0x54000000u) {
+    // B.cond / BC.cond 19 bit signed offset
+    if ((inst & 0xff000000u) == 0x54000000u) {
         int64_t imm = (int64_t)sx((inst >> 5) & 0x7ffff, 19) << 2;
         uintptr_t dst = pc + (uintptr_t)imm;
-        unsigned cond = inst & 0xf;
-        dst = a64_label_target(dst, src_vmaddr, out_base, labels, nlabels);
-        if (!emit_u32(out, cap, len, 0x54000040u | cond | (2 << 5)))
+        if (is_stolen_insn(stolen, dst))
+            return emit_stolen_branch(out, cap, len, inst, 5, 19, stolen, dst);
+        if (!emit_u32(out, cap, len, 0x54000000u | (inst & 0x1f) | (2 << 5)))
             return false;
         if (!emit_u32(out, cap, len, 0x14000005u))
             return false;
@@ -200,7 +211,8 @@ static bool a64_emit_one(uint8_t *out, size_t cap, size_t *len,
         uintptr_t dst = pc + (uintptr_t)imm;
         unsigned rt = inst & 0x1f;
         uint32_t sf_op = inst & 0x81000000u;
-        dst = a64_label_target(dst, src_vmaddr, out_base, labels, nlabels);
+        if (is_stolen_insn(stolen, dst))
+            return emit_stolen_branch(out, cap, len, inst, 5, 19, stolen, dst);
         if (!emit_u32(out, cap, len, 0x34000040u | sf_op | (rt) | (2 << 5)))
             return false;
         if (!emit_u32(out, cap, len, 0x14000005u))
@@ -212,12 +224,10 @@ static bool a64_emit_one(uint8_t *out, size_t cap, size_t *len,
     if ((inst & 0x7e000000u) == 0x36000000u) {
         int64_t imm = (int64_t)sx((inst >> 5) & 0x3fff, 14) << 2;
         uintptr_t dst = pc + (uintptr_t)imm;
-        unsigned rt = inst & 0x1f;
-        unsigned bit = ((inst >> 19) & 0x1f) | ((inst >> 26) & 0x20);
-        uint32_t op = inst & 0x01000000u;
-        dst = a64_label_target(dst, src_vmaddr, out_base, labels, nlabels);
-        if (!emit_u32(out, cap, len,
-                0x36000040u | op | (rt) | ((bit & 0x1f) << 19) | (((bit >> 5) & 1) << 31) | (2 << 5)))
+        uint32_t test_bit = inst & 0xfff8001fu;
+        if (is_stolen_insn(stolen, dst))
+            return emit_stolen_branch(out, cap, len, inst, 5, 14, stolen, dst);
+        if (!emit_u32(out, cap, len, test_bit | (2 << 5)))
             return false;
         if (!emit_u32(out, cap, len, 0x14000005u))
             return false;
@@ -230,6 +240,9 @@ static bool a64_emit_one(uint8_t *out, size_t cap, size_t *len,
         int64_t imm = ((int64_t)((inst >> 29) & 3) | ((int64_t)((inst >> 5) & 0x7ffff) << 2));
         imm = sx((int32_t)imm, 21);
         uintptr_t dst = pc + (uintptr_t)imm;
+        // the hook shell overwrites what this pointer refers to
+        if (dst != src_vmaddr && dst - src_vmaddr < want_len)
+            return false;
         return emit_ldr64_imm(out, cap, len, rd, dst);
     }
 
@@ -329,11 +342,8 @@ GPWNAPI bool reloc_aarch64(uintptr_t src_vmaddr, const void *src, size_t want_le
         return false;
     if (src_vmaddr & 3)
         return false;
-    size_t len = 0;
     size_t i = 0;
-    size_t nlabels = 0;
     const uint8_t *s = (const uint8_t *)src;
-    a64_label labels[A64_MAX_INSNS];
     size_t code_len = want_len;
 
     // a forward literal load marks the first stolen byte that is data
@@ -365,35 +375,28 @@ GPWNAPI bool reloc_aarch64(uintptr_t src_vmaddr, const void *src, size_t want_le
         i += 4;
     }
 
-    // first pass sizes the relocated code; the label map makes intra-range
-    // branches land on the relocated copy instead of the patched original
-    i = 0;
-    while (i < code_len) {
-        uint32_t inst;
-        if (i + 4 > code_len)
-            return false;
-        if (nlabels >= A64_MAX_INSNS)
-            return false;
-        memcpy(&inst, s + i, 4);
-        labels[nlabels].src = src_vmaddr + i;
-        labels[nlabels].rel = len;
-        nlabels++;
-        if (!a64_emit_one(0, 0, &len, (uintptr_t)out, src_vmaddr + i,
-                inst, src_vmaddr, s, want_len, 0, 0))
-            return false;
-        i += 4;
-    }
-    if (!nlabels)
+    if (code_len % 4 != 0 || code_len / 4 > A64_MAX_INSNS)
         return false;
+    a64_stolen stolen = {
+        .src_vmaddr = src_vmaddr,
+        .src = s,
+        .len = want_len,
+        .code_len = code_len,
+    };
 
-    len = 0;
-    for (size_t k = 0; k < nlabels; k++) {
-        uint32_t inst;
-        size_t off = (size_t)(labels[k].src - src_vmaddr);
-        memcpy(&inst, s + off, 4);
-        if (!a64_emit_one(out, out_cap, &len, (uintptr_t)out,
-                labels[k].src, inst, src_vmaddr, s, want_len, labels, nlabels))
-            return false;
+    // first pass only finds where each insn ends up
+    size_t len = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        uint8_t *dst = pass == 0 ? NULL : out;
+        len = 0;
+        for (i = 0; i < code_len; i += 4) {
+            uint32_t inst;
+            memcpy(&inst, s + i, 4);
+            stolen.moved_to[i / 4] = len;
+            if (!a64_emit_one(dst, out_cap, &len, src_vmaddr + i, inst,
+                    &stolen))
+                return false;
+        }
     }
 
     res->orig_size = want_len;

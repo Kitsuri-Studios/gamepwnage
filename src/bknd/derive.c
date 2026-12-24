@@ -35,48 +35,11 @@ GPWNAPI uintptr_t slot_get(const gpwn_slot *slots, size_t n, const char *name) {
 }
 
 static void report_fail(gpwn_derive_report *rep, unsigned ri,
-    const char *slot, const char *msg, int multi) {
-    if (!rep)
-        return;
+    const char *slot, const char *msg) {
     rep->ok = 0;
     rep->rule_i = ri;
     rep->bad_slot = slot;
     rep->msg = msg;
-    if (multi)
-        rep->multi++;
-    else
-        rep->missed++;
-}
-
-static void mark_multi(gpwn_slot *slots, size_t nslots, const char *name) {
-    gpwn_slot *s = slot_find(slots, nslots, name);
-    if (s)
-        s->flags |= GPWN_SLOT_MULTI;
-}
-
-static void report_multi(gpwn_slot *slots, size_t nslots,
-    gpwn_derive_report *rep, unsigned ri, const char *slot, const char *msg) {
-    mark_multi(slots, nslots, slot);
-    report_fail(rep, ri, slot, msg, 1);
-}
-
-static int set_slot(gpwn_slot *slots, size_t nslots, const char *name,
-    uintptr_t addr, gpwn_derive_report *rep) {
-    gpwn_slot *s = slot_find(slots, nslots, name);
-    if (!s) {
-        if (rep) {
-            rep->ok = 0;
-            rep->bad_slot = name;
-            rep->msg = "missing slot";
-        }
-        return 0;
-    }
-    s->addr = addr;
-    s->flags = (s->flags & ~(GPWN_SLOT_MISS | GPWN_SLOT_MULTI))
-        | GPWN_SLOT_DERIVED | GPWN_SLOT_HIT;
-    if (rep)
-        rep->filled++;
-    return 1;
 }
 
 static uintptr_t resolve_base(const gpwn_derive_ctx *ctx) {
@@ -119,34 +82,6 @@ static size_t rule_flen(const void *fn, size_t span, gpwn_isa isa) {
     return scan_cap(fn, span);
 }
 
-static int unique_str_xref(const char *lib, const char *str,
-    int str_flags, unsigned kinds, void **out_site, int *multi) {
-    *out_site = NULL;
-    *multi = 0;
-    if (!lib || !str)
-        return 0;
-    void *hits[4];
-    size_t ns = find_str_n(lib, str, str_flags, hits, 4);
-    if (!ns)
-        return 0;
-    if (ns > 1) {
-        *multi = 1;
-        return 0;
-    }
-    if (!kinds)
-        kinds = GPWN_XREF_DATA;
-    gpwn_xref x[4];
-    size_t nx = xref_n(lib, hits[0], kinds, x, 4);
-    if (!nx)
-        return 0;
-    if (nx > 1) {
-        *multi = 1;
-        return 0;
-    }
-    *out_site = x[0].site;
-    return 1;
-}
-
 static int unique_byte_pat(const char *lib, const char *sig,
     void **out, int *multi) {
     *out = NULL;
@@ -172,647 +107,397 @@ static int unique_byte_pat(const char *lib, const char *sig,
     return 1;
 }
 
-/* the same bytes can show up in two maps. count one string, not two. */
-static size_t dedupe_str_results(void **hits, size_t ns, size_t nbytes) {
-    size_t out = 0;
-    if (!hits || !ns || !nbytes)
-        return 0;
-    for (size_t i = 0; i < ns; i++) {
-        const char *a = (const char *)hits[i];
-        if (!a)
-            continue;
-        int dup = 0;
-        for (size_t j = 0; j < out; j++) {
-            if (memcmp((const char *)hits[j], a, nbytes) == 0) {
-                dup = 1;
-                break;
-            }
-        }
-        if (!dup)
-            hits[out++] = hits[i];
-    }
-    return out;
+typedef struct {
+    const gpwn_derive_ctx *ctx;
+    const gpwn_derive_rule *r;
+    unsigned ri;
+    gpwn_isa isa;
+    gpwn_slot *slots;
+    size_t nslots;
+    gpwn_derive_report *rep;
+    size_t span;
+    size_t back;
+} rule_run;
+
+/* The rule functions below return 0 to stop the run, 1 to continue. */
+
+static int miss_slot(const rule_run *run, const char *slot, const char *msg) {
+    if (!(run->r->flags & GPWN_DRV_F_REQ))
+        return 1;
+    report_fail(run->rep, run->ri, slot, msg);
+    run->rep->missed++;
+    return 0;
 }
 
-static int need_slot(gpwn_slot *slots, size_t nslots, const char *name,
-    unsigned ri, int req, gpwn_derive_report *rep, gpwn_slot **out) {
-    gpwn_slot *in = slot_find(slots, nslots, name);
-    if (!in || !in->addr) {
-        if (req)
-            report_fail(rep, ri, name, "empty in", 0);
+static int miss(const rule_run *run, const char *msg) {
+    return miss_slot(run, run->r->out, msg);
+}
+
+static int fail_multi(const rule_run *run, const char *msg) {
+    gpwn_slot *s = slot_find(run->slots, run->nslots, run->r->out);
+    if (s)
+        s->flags |= GPWN_SLOT_MULTI;
+    report_fail(run->rep, run->ri, run->r->out, msg);
+    run->rep->multi++;
+    return 0;
+}
+
+static int fail_bad_rule(const rule_run *run) {
+    report_fail(run->rep, run->ri, run->r->out, "bad rule");
+    run->rep->missed++;
+    return 0;
+}
+
+static int set_slot(const rule_run *run, const char *name, uintptr_t addr) {
+    gpwn_slot *s = slot_find(run->slots, run->nslots, name);
+    if (!s) {
+        run->rep->ok = 0;
+        run->rep->bad_slot = name;
+        run->rep->msg = "missing slot";
         return 0;
     }
-    *out = in;
+    s->addr = addr;
+    s->flags = (s->flags & ~(GPWN_SLOT_MISS | GPWN_SLOT_MULTI))
+        | GPWN_SLOT_DERIVED | GPWN_SLOT_HIT;
+    run->rep->filled++;
     return 1;
 }
 
-static int apply_rule(const gpwn_derive_ctx *ctx, gpwn_isa isa,
-    gpwn_slot *slots, size_t nslots, const gpwn_derive_rule *r, unsigned ri,
-    gpwn_derive_report *rep) {
-    int req = (r->flags & GPWN_DRV_F_REQ) != 0;
-    int uniq = (r->flags & GPWN_DRV_F_UNIQUE) != 0;
-    size_t span = rule_span(ctx, r->max_fwd);
-    size_t back = rule_back(ctx, r->max_back);
+static int set_out(const rule_run *run, uintptr_t addr) {
+    return set_slot(run, run->r->out, addr);
+}
 
+static int set_out_or_miss(const rule_run *run, const void *hit,
+    const char *msg) {
+    return hit ? set_out(run, (uintptr_t)hit) : miss(run, msg);
+}
+
+static int set_out_nth(const rule_run *run, const uintptr_t *addrs, size_t n,
+    const char *msg) {
+    return run->r->nth < n ? set_out(run, addrs[run->r->nth]) : miss(run, msg);
+}
+
+static int set_out_site(const rule_run *run, void *site) {
+    if (!(run->r->flags & GPWN_DRV_F_FN))
+        return set_out(run, (uintptr_t)site);
+    return set_out_or_miss(run, fn_start(site, run->back, run->isa),
+        "fn_start miss");
+}
+
+static int wants_unique(const rule_run *run) {
+    return (run->r->flags & GPWN_DRV_F_UNIQUE) != 0;
+}
+
+static int rule_str_flags(const gpwn_derive_rule *r) {
+    return r->str_flags ? r->str_flags : (GPWN_STR_NUL | GPWN_STR_RODATA);
+}
+
+static unsigned rule_kinds(const gpwn_derive_rule *r, unsigned fallback) {
+    return r->xref_kinds ? r->xref_kinds : fallback;
+}
+
+static gpwn_fn_pred rule_pred(const gpwn_derive_rule *r) {
+    return (gpwn_fn_pred){
+        .size_min = r->size_min,
+        .size_max = r->size_max,
+        .pat = r->pat,
+        .plen = r->plen,
+        .bmask = r->bmask,
+        .pat_entry = (r->flags & GPWN_DRV_F_ENTRY) != 0,
+        .pat_off = r->pat_off,
+        .match_imm = r->match_imm,
+        .rd = r->rd,
+        .imm = r->imm,
+        .prologue = (r->flags & GPWN_DRV_F_PROL) != 0,
+        .u32 = r->u32,
+        .umask = r->mask,
+    };
+}
+
+static int rule_has_args(const gpwn_derive_ctx *ctx,
+    const gpwn_derive_rule *r) {
     switch (r->op) {
-    case GPWN_DRV_SET: {
-        if (!r->out)
-            goto bad_rule;
-        uintptr_t base = resolve_base(ctx);
-        if (!base && ctx->lib) {
-            if (req) {
-                report_fail(rep, ri, r->out, "no lib base", 0);
+    case GPWN_DRV_SET:
+        return r->out != NULL;
+    case GPWN_DRV_STR_XREF:
+        return r->out && r->str && ctx->lib;
+    case GPWN_DRV_BYTE_PAT:
+        return r->out && r->str;
+    case GPWN_DRV_STR_WITH:
+        return r->out && r->str && r->str2;
+    case GPWN_DRV_COPY:
+    case GPWN_DRV_FN_START:
+    case GPWN_DRV_BL_NTH:
+    case GPWN_DRV_NEXT_FN:
+    case GPWN_DRV_NEXT_TERM:
+    case GPWN_DRV_NANO:
+    case GPWN_DRV_FIND_U32:
+    case GPWN_DRV_FIND_IMM:
+    case GPWN_DRV_BL_WHERE:
+    case GPWN_DRV_DATA_REF:
+    case GPWN_DRV_VT_PICK:
+        return r->out && r->in;
+    case GPWN_DRV_FIND_BYTES:
+        return r->out && r->in && r->pat && r->plen;
+    case GPWN_DRV_FIND_MASK:
+        return r->out && r->in && r->pat && r->bmask && r->plen;
+    case GPWN_DRV_BL_CALLER:
+        return r->out && r->in && ctx->lib;
+    case GPWN_DRV_CALL_CLUSTER:
+    case GPWN_DRV_ADR_BACK_N:
+        return r->in != NULL;
+    default:
+        return 0;
+    }
+}
+
+static int apply_set(const rule_run *run) {
+    uintptr_t base = resolve_base(run->ctx);
+    if (!base && run->ctx->lib)
+        return miss(run, "no lib base");
+    return set_out(run, base + run->r->rva);
+}
+
+static int apply_str_xref(const rule_run *run) {
+    const gpwn_derive_rule *r = run->r;
+    const char *lib = run->ctx->lib;
+    void *str = find_str(lib, r->str, rule_str_flags(r));
+    if (!str)
+        return miss(run, "str_xref miss");
+    gpwn_xref x[16];
+    size_t nx = xref_n(lib, str, rule_kinds(r, GPWN_XREF_DATA), x, 16);
+    if (!nx)
+        return miss(run, "str_xref miss");
+    if (wants_unique(run) && nx > 1)
+        return fail_multi(run, "multi str/xref");
+    if (r->nth >= nx)
+        return miss(run, "str_xref nth miss");
+    return set_out_site(run, x[r->nth].site);
+}
+
+static int apply_str_with(const rule_run *run) {
+    const gpwn_derive_rule *r = run->r;
+    gpwn_xref hits[8];
+    size_t nh = str_xref_with(run->ctx->lib, r->str, r->str2,
+        rule_str_flags(r), rule_kinds(r, GPWN_XREF_DATA), hits, 8);
+    if (!nh)
+        return miss(run, "str_with miss");
+    if (wants_unique(run) && nh > 1)
+        return fail_multi(run, "multi str_with");
+    return set_out_site(run, hits[0].site);
+}
+
+static int apply_byte_pat(const rule_run *run) {
+    int multi = 0;
+    void *hit = NULL;
+    if (unique_byte_pat(run->ctx->lib, run->r->str, &hit, &multi))
+        return set_out(run, (uintptr_t)hit);
+    if (multi && wants_unique(run))
+        return fail_multi(run, "multi byte_pat");
+    return miss(run, "byte_pat miss");
+}
+
+static int apply_call_cluster(const rule_run *run, void *in) {
+    const gpwn_derive_rule *r = run->r;
+    uintptr_t callees[64];
+    size_t nc = fn_call_cluster(in, rule_flen(in, run->span, run->isa),
+        run->isa, callees, 64);
+    if (r->outs && r->nouts) {
+        for (size_t i = 0; i < nc && i < r->nouts; i++) {
+            if (!set_slot(run, r->outs[i], callees[i]))
                 return 0;
-            }
-            return 1;
         }
-        if (!set_slot(slots, nslots, r->out, base + r->rva, rep))
-            return 0;
+        if (nc < r->nouts)
+            return miss_slot(run, r->outs[nc], "cluster short");
         return 1;
     }
-    case GPWN_DRV_COPY: {
-        if (!r->out || !r->in)
-            goto bad_rule;
-        gpwn_slot *in = slot_find(slots, nslots, r->in);
-        if (!in || !in->addr) {
-            if (req) {
-                report_fail(rep, ri, r->in, "empty in", 0);
+    if (!r->out)
+        return fail_bad_rule(run);
+    return set_out_nth(run, callees, nc, "cluster nth miss");
+}
+
+static int apply_adr_back(const rule_run *run, void *in) {
+    enum { MAX_TARGETS = 32 };
+    const gpwn_derive_rule *r = run->r;
+    uintptr_t tgts[MAX_TARGETS];
+    size_t want = r->nouts ? r->nouts : (size_t)r->nth + 1u;
+    if (want > MAX_TARGETS)
+        want = MAX_TARGETS;
+    size_t nt = adr_back_n(in, run->back, run->isa, tgts, want,
+        (r->flags & GPWN_DRV_F_PROL) != 0);
+    if (r->outs && r->nouts) {
+        if (nt < r->nouts)
+            return miss_slot(run, r->outs[nt], "adr_back short");
+        for (size_t i = 0; i < r->nouts; i++) {
+            if (!set_slot(run, r->outs[i], tgts[i]))
                 return 0;
-            }
-            return 1;
         }
-        return set_slot(slots, nslots, r->out, in->addr, rep);
+        return 1;
     }
-    case GPWN_DRV_STR_XREF: {
-        /* nth exists because one string can have several xrefs */
-        if (!r->out || !r->str || !ctx->lib)
-            goto bad_rule;
-        int sf = r->str_flags ? r->str_flags : (GPWN_STR_NUL | GPWN_STR_RODATA);
-        void *hits[4];
-        size_t ns = find_str_n(ctx->lib, r->str, sf, hits, 4);
-        size_t nbytes = strlen(r->str);
-        if (sf & GPWN_STR_NUL)
-            nbytes++;
-        ns = dedupe_str_results(hits, ns, nbytes);
-        if (!ns) {
-            if (req) {
-                report_fail(rep, ri, r->out, "str_xref miss", 0);
-                return 0;
-            }
-            return 1;
-        }
-        if (ns > 1) {
-            if (req) {
-                report_multi(slots, nslots, rep, ri, r->out, "multi str");
-                return 0;
-            }
-            return 1;
-        }
-        unsigned kinds = r->xref_kinds ? r->xref_kinds : GPWN_XREF_DATA;
-        gpwn_xref x[16];
-        size_t nx = xref_n(ctx->lib, hits[0], kinds, x, 16);
-        if (!nx) {
-            if (req) {
-                report_fail(rep, ri, r->out, "str_xref miss", 0);
-                return 0;
-            }
-            return 1;
-        }
-        if (uniq && nx > 1) {
-            report_multi(slots, nslots, rep, ri, r->out, "multi str/xref");
-            return 0;
-        }
-        if (r->nth >= nx) {
-            if (req) {
-                report_fail(rep, ri, r->out, "str_xref nth miss", 0);
-                return 0;
-            }
-            return 1;
-        }
-        void *addr = x[r->nth].site;
-        if (r->flags & GPWN_DRV_F_FN) {
-            void *fn = fn_start(addr, back, isa);
-            if (!fn) {
-                if (req) {
-                    report_fail(rep, ri, r->out, "fn_start miss", 0);
-                    return 0;
-                }
-                return 1;
-            }
-            addr = fn;
-        }
-        return set_slot(slots, nslots, r->out, (uintptr_t)addr, rep);
+    if (!r->out)
+        return fail_bad_rule(run);
+    return set_out_nth(run, tgts, nt, "adr_back nth miss");
+}
+
+static int apply_bl_where(const rule_run *run, void *in) {
+    const gpwn_derive_rule *r = run->r;
+    size_t flen = fn_span(in, run->span, run->isa);
+    if (!flen)
+        return miss(run, "no fn span");
+    gpwn_fn_pred pred = rule_pred(r);
+    if (r->str && run->ctx->lib) {
+        pred.must_ref = (uintptr_t)find_str(run->ctx->lib, r->str,
+            rule_str_flags(r));
+        if (!pred.must_ref)
+            return miss(run, "bl_where str miss");
     }
-    case GPWN_DRV_FN_START: {
-        if (!r->out || !r->in)
-            goto bad_rule;
-        gpwn_slot *in = slot_find(slots, nslots, r->in);
-        if (!in || !in->addr) {
-            if (req) {
-                report_fail(rep, ri, r->in, "empty in", 0);
-                return 0;
-            }
+    uintptr_t hits[32];
+    size_t nh = fn_bl_where_n(in, flen, run->isa, &pred, hits, 32);
+    if (wants_unique(run) && nh > 1)
+        return fail_multi(run, "multi bl_where");
+    return set_out_nth(run, hits, nh, "bl_where miss");
+}
+
+static int apply_data_ref(const rule_run *run, void *in) {
+    size_t flen = fn_span(in, run->span, run->isa);
+    if (!flen)
+        return miss(run, "no fn span");
+    gpwn_xref refs[64];
+    size_t nr = fn_data_refs(in, flen, run->isa, refs, 64);
+    if (run->r->nth >= nr)
+        return miss(run, "data_ref miss");
+    return set_out(run, (uintptr_t)refs[run->r->nth].target);
+}
+
+static int has_addr(const uintptr_t *addrs, size_t n, uintptr_t addr) {
+    for (size_t i = 0; i < n; i++) {
+        if (addrs[i] == addr)
             return 1;
-        }
-        void *fn = fn_start((void *)in->addr, back, isa);
-        if (!fn) {
-            if (req) {
-                report_fail(rep, ri, r->out, "fn_start miss", 0);
-                return 0;
-            }
-            return 1;
-        }
-        return set_slot(slots, nslots, r->out, (uintptr_t)fn, rep);
     }
-    case GPWN_DRV_BL_NTH: {
-        if (!r->out || !r->in)
-            goto bad_rule;
-        gpwn_slot *in = slot_find(slots, nslots, r->in);
-        if (!in || !in->addr) {
-            if (req) {
-                report_fail(rep, ri, r->in, "empty in", 0);
-                return 0;
-            }
-            return 1;
-        }
-        size_t flen = rule_flen((void *)in->addr, span, isa);
-        void *tgt = fn_bl_nth((void *)in->addr, flen, isa, r->nth);
-        if (!tgt) {
-            if (req) {
-                report_fail(rep, ri, r->out, "bl_nth miss", 0);
-                return 0;
-            }
-            return 1;
-        }
-        return set_slot(slots, nslots, r->out, (uintptr_t)tgt, rep);
+    return 0;
+}
+
+static int apply_bl_caller(const rule_run *run, void *in) {
+    enum { MAX_CALL_SITES = 64, MAX_CALLERS = 32 };
+    const gpwn_derive_rule *r = run->r;
+    gpwn_fn_pred pred = rule_pred(r);
+    if (r->str)
+        pred.must_ref = slot_get(run->slots, run->nslots, r->str);
+
+    gpwn_xref sites[MAX_CALL_SITES];
+    size_t nsites = xref_n(run->ctx->lib, in, rule_kinds(r, GPWN_XREF_BL),
+        sites, MAX_CALL_SITES);
+    uintptr_t callers[MAX_CALLERS];
+    size_t n = 0;
+    for (size_t i = 0; i < nsites && n < MAX_CALLERS; i++) {
+        void *caller = fn_start(sites[i].site, run->back, run->isa);
+        if (!caller)
+            caller = sites[i].site;
+        if (!has_addr(callers, n, (uintptr_t)caller)
+            && fn_match(caller, run->isa, &pred))
+            callers[n++] = (uintptr_t)caller;
     }
-    case GPWN_DRV_NEXT_FN: {
-        if (!r->out || !r->in)
-            goto bad_rule;
-        gpwn_slot *in = slot_find(slots, nslots, r->in);
-        if (!in || !in->addr) {
-            if (req) {
-                report_fail(rep, ri, r->in, "empty in", 0);
-                return 0;
-            }
-            return 1;
-        }
-        void *nxt = fn_next((void *)in->addr, span, isa);
-        if (!nxt) {
-            if (req) {
-                report_fail(rep, ri, r->out, "next_fn miss", 0);
-                return 0;
-            }
-            return 1;
-        }
-        return set_slot(slots, nslots, r->out, (uintptr_t)nxt, rep);
+    if (wants_unique(run) && n > 1)
+        return fail_multi(run, "multi bl_caller");
+    return set_out_nth(run, callers, n,
+        nsites ? "bl_caller miss" : "bl_caller no xref");
+}
+
+static int apply_vt_pick(const rule_run *run, void *in) {
+    const char *lib = run->ctx->lib;
+    uintptr_t vt = (uintptr_t)in;
+    gpwn_fn_pred pred = rule_pred(run->r);
+    if (!wants_unique(run))
+        return set_out_or_miss(run,
+            (void *)vt_pick(vt, &pred, run->r->nth, lib, run->isa),
+            "vt_pick miss");
+    uintptr_t hit = vt_pick_unique(vt, &pred, lib, run->isa);
+    if (hit)
+        return set_out(run, hit);
+    int is_ambiguous = (run->r->flags & GPWN_DRV_F_REQ)
+        && vt_pick(vt, &pred, 0, lib, run->isa)
+        && vt_pick(vt, &pred, 1, lib, run->isa);
+    return is_ambiguous ? fail_multi(run, "vt_pick multi")
+        : miss(run, "vt_pick miss");
+}
+
+static int apply_from_in(const rule_run *run, void *in) {
+    const gpwn_derive_rule *r = run->r;
+    size_t span = run->span;
+    gpwn_isa isa = run->isa;
+
+    switch (r->op) {
+    case GPWN_DRV_COPY:
+        return set_out(run, (uintptr_t)in);
+    case GPWN_DRV_FN_START:
+        return set_out_or_miss(run, fn_start(in, run->back, isa),
+            "fn_start miss");
+    case GPWN_DRV_NEXT_FN:
+        return set_out_or_miss(run, fn_next(in, span, isa), "next_fn miss");
+    case GPWN_DRV_NEXT_TERM:
+        return set_out_or_miss(run, fn_next_term(in, span, isa),
+            "next_term miss");
+    case GPWN_DRV_NANO:
+        return set_out_or_miss(run, nano_target(in, span, isa), "nano miss");
+    case GPWN_DRV_BL_NTH:
+        return set_out_or_miss(run,
+            fn_bl_nth(in, rule_flen(in, span, isa), isa, r->nth),
+            "bl_nth miss");
+    case GPWN_DRV_FIND_U32:
+        return set_out_or_miss(run,
+            fn_find_u32_mask(in, rule_flen(in, span, isa), r->u32, r->mask),
+            "find_u32 miss");
+    case GPWN_DRV_FIND_IMM:
+        return set_out_or_miss(run,
+            fn_find_imm(in, rule_flen(in, span, isa), isa, r->rd, r->imm),
+            "find_imm miss");
+    case GPWN_DRV_FIND_BYTES:
+        return set_out_or_miss(run,
+            fn_find_bytes(in, rule_flen(in, span, isa), r->pat, r->plen),
+            "find_bytes miss");
+    case GPWN_DRV_FIND_MASK:
+        return set_out_or_miss(run,
+            fn_find_mask(in, rule_flen(in, span, isa), r->pat, r->bmask,
+                r->plen),
+            "find_mask miss");
+    case GPWN_DRV_CALL_CLUSTER:
+        return apply_call_cluster(run, in);
+    case GPWN_DRV_ADR_BACK_N:
+        return apply_adr_back(run, in);
+    case GPWN_DRV_BL_WHERE:
+        return apply_bl_where(run, in);
+    case GPWN_DRV_DATA_REF:
+        return apply_data_ref(run, in);
+    case GPWN_DRV_BL_CALLER:
+        return apply_bl_caller(run, in);
+    case GPWN_DRV_VT_PICK:
+        return apply_vt_pick(run, in);
+    default:
+        return fail_bad_rule(run);
     }
-    case GPWN_DRV_NANO: {
-        if (!r->out || !r->in)
-            goto bad_rule;
-        gpwn_slot *in = slot_find(slots, nslots, r->in);
-        if (!in || !in->addr) {
-            if (req) {
-                report_fail(rep, ri, r->in, "empty in", 0);
-                return 0;
-            }
-            return 1;
-        }
-        void *tgt = nano_target((void *)in->addr, span, isa);
-        if (!tgt) {
-            if (req) {
-                report_fail(rep, ri, r->out, "nano miss", 0);
-                return 0;
-            }
-            return 1;
-        }
-        return set_slot(slots, nslots, r->out, (uintptr_t)tgt, rep);
-    }
-    case GPWN_DRV_FIND_U32: {
-        if (!r->out || !r->in)
-            goto bad_rule;
-        gpwn_slot *in = slot_find(slots, nslots, r->in);
-        if (!in || !in->addr) {
-            if (req) {
-                report_fail(rep, ri, r->in, "empty in", 0);
-                return 0;
-            }
-            return 1;
-        }
-        size_t flen = rule_flen((void *)in->addr, span, isa);
-        void *hit = fn_find_u32_mask((void *)in->addr, flen, r->u32, r->mask);
-        if (!hit) {
-            if (req) {
-                report_fail(rep, ri, r->out, "find_u32 miss", 0);
-                return 0;
-            }
-            return 1;
-        }
-        return set_slot(slots, nslots, r->out, (uintptr_t)hit, rep);
-    }
-    case GPWN_DRV_FIND_IMM: {
-        if (!r->out || !r->in)
-            goto bad_rule;
-        gpwn_slot *in = slot_find(slots, nslots, r->in);
-        if (!in || !in->addr) {
-            if (req) {
-                report_fail(rep, ri, r->in, "empty in", 0);
-                return 0;
-            }
-            return 1;
-        }
-        size_t flen = rule_flen((void *)in->addr, span, isa);
-        void *hit = fn_find_imm((void *)in->addr, flen, isa, r->rd, r->imm);
-        if (!hit) {
-            if (req) {
-                report_fail(rep, ri, r->out, "find_imm miss", 0);
-                return 0;
-            }
-            return 1;
-        }
-        return set_slot(slots, nslots, r->out, (uintptr_t)hit, rep);
-    }
-    case GPWN_DRV_FIND_BYTES: {
-        if (!r->out || !r->in || !r->pat || !r->plen)
-            goto bad_rule;
-        gpwn_slot *in = slot_find(slots, nslots, r->in);
-        if (!in || !in->addr) {
-            if (req) {
-                report_fail(rep, ri, r->in, "empty in", 0);
-                return 0;
-            }
-            return 1;
-        }
-        size_t flen = rule_flen((void *)in->addr, span, isa);
-        void *hit = fn_find_bytes((void *)in->addr, flen, r->pat, r->plen);
-        if (!hit) {
-            if (req) {
-                report_fail(rep, ri, r->out, "find_bytes miss", 0);
-                return 0;
-            }
-            return 1;
-        }
-        return set_slot(slots, nslots, r->out, (uintptr_t)hit, rep);
-    }
-    case GPWN_DRV_CALL_CLUSTER: {
-        if (!r->in)
-            goto bad_rule;
-        gpwn_slot *in = slot_find(slots, nslots, r->in);
-        if (!in || !in->addr) {
-            if (req) {
-                report_fail(rep, ri, r->in, "empty in", 0);
-                return 0;
-            }
-            return 1;
-        }
-        size_t flen = rule_flen((void *)in->addr, span, isa);
-        uintptr_t callees[64];
-        size_t nc = fn_call_cluster((void *)in->addr, flen, isa, callees, 64);
-        if (r->outs && r->nouts) {
-            size_t fill = nc < r->nouts ? nc : r->nouts;
-            for (size_t i = 0; i < fill; i++) {
-                if (!set_slot(slots, nslots, r->outs[i], callees[i], rep))
-                    return 0;
-            }
-            if (nc < r->nouts) {
-                if (req) {
-                    report_fail(rep, ri, r->outs[nc], "cluster short", 0);
-                    return 0;
-                }
-                return 1;
-            }
-            return 1;
-        }
-        if (!r->out)
-            goto bad_rule;
-        if (r->nth >= nc) {
-            if (req) {
-                report_fail(rep, ri, r->out, "cluster nth miss", 0);
-                return 0;
-            }
-            return 1;
-        }
-        return set_slot(slots, nslots, r->out, callees[r->nth], rep);
-    }
-    case GPWN_DRV_ADR_BACK_N: {
-        if (!r->in)
-            goto bad_rule;
-        gpwn_slot *in = slot_find(slots, nslots, r->in);
-        if (!in || !in->addr) {
-            if (req) {
-                report_fail(rep, ri, r->in, "empty in", 0);
-                return 0;
-            }
-            return 1;
-        }
-        uintptr_t tgts[32];
-        size_t want = r->nouts ? r->nouts : (size_t)r->nth + 1u;
-        if (want > 32)
-            want = 32;
-        size_t nt = adr_back_n((void *)in->addr, back, isa, tgts, want,
-            (r->flags & GPWN_DRV_F_PROL) ? 1 : 0);
-        if (r->outs && r->nouts) {
-            if (nt < r->nouts) {
-                if (req) {
-                    report_fail(rep, ri, r->outs[nt], "adr_back short", 0);
-                    return 0;
-                }
-                return 1;
-            }
-            for (size_t i = 0; i < r->nouts; i++) {
-                if (!set_slot(slots, nslots, r->outs[i], tgts[i], rep))
-                    return 0;
-            }
-            return 1;
-        }
-        if (!r->out)
-            goto bad_rule;
-        if (r->nth >= nt) {
-            if (req) {
-                report_fail(rep, ri, r->out, "adr_back nth miss", 0);
-                return 0;
-            }
-            return 1;
-        }
-        return set_slot(slots, nslots, r->out, tgts[r->nth], rep);
-    }
-    case GPWN_DRV_BYTE_PAT: {
-        if (!r->out || !r->str)
-            goto bad_rule;
-        int multi = 0;
-        void *hit = NULL;
-        int ok = unique_byte_pat(ctx->lib, r->str, &hit, &multi);
-        if (!ok) {
-            if (multi && uniq) {
-                report_multi(slots, nslots, rep, ri, r->out, "multi byte_pat");
-                return 0;
-            }
-            if (req) {
-                report_fail(rep, ri, r->out, "byte_pat miss", 0);
-                return 0;
-            }
-            return 1;
-        }
-        return set_slot(slots, nslots, r->out, (uintptr_t)hit, rep);
-    }
-    case GPWN_DRV_NEXT_TERM: {
-        if (!r->out || !r->in)
-            goto bad_rule;
-        gpwn_slot *in = NULL;
-        if (!need_slot(slots, nslots, r->in, ri, req, rep, &in))
-            return req ? 0 : 1;
-        void *nxt = fn_next_term((void *)in->addr, span, isa);
-        if (!nxt) {
-            if (req) {
-                report_fail(rep, ri, r->out, "next_term miss", 0);
-                return 0;
-            }
-            return 1;
-        }
-        return set_slot(slots, nslots, r->out, (uintptr_t)nxt, rep);
-    }
-    case GPWN_DRV_BL_WHERE: {
-        if (!r->out || !r->in)
-            goto bad_rule;
-        gpwn_slot *in = NULL;
-        if (!need_slot(slots, nslots, r->in, ri, req, rep, &in))
-            return req ? 0 : 1;
-        size_t flen = fn_span((void *)in->addr, span, isa);
-        if (!flen) {
-            if (req) {
-                report_fail(rep, ri, r->out, "no fn span", 0);
-                return 0;
-            }
-            return 1;
-        }
-        gpwn_fn_pred pred;
-        memset(&pred, 0, sizeof(pred));
-        pred.size_min = r->size_min;
-        pred.size_max = r->size_max;
-        if (r->flags & GPWN_DRV_F_PROL)
-            pred.prologue = 1;
-        pred.pat = r->pat;
-        pred.plen = r->plen;
-        pred.bmask = r->bmask;
-        pred.pat_entry = (r->flags & GPWN_DRV_F_ENTRY) ? 1 : 0;
-        pred.pat_off = r->pat_off;
-        pred.u32 = r->u32;
-        pred.umask = r->mask;
-        pred.match_imm = r->match_imm;
-        pred.rd = r->rd;
-        pred.imm = r->imm;
-        if (r->str && ctx->lib) {
-            int sf = r->str_flags ? r->str_flags : (GPWN_STR_NUL | GPWN_STR_RODATA);
-            void *s = find_str(ctx->lib, r->str, sf);
-            if (!s) {
-                if (req) {
-                    report_fail(rep, ri, r->out, "bl_where str miss", 0);
-                    return 0;
-                }
-                return 1;
-            }
-            pred.must_ref = (uintptr_t)s;
-        }
-        uintptr_t hits[32];
-        size_t nh = fn_bl_where_n((void *)in->addr, flen, isa, &pred, hits, 32);
-        if (uniq && nh > 1) {
-            report_multi(slots, nslots, rep, ri, r->out, "multi bl_where");
-            return 0;
-        }
-        if (r->nth >= nh) {
-            if (req) {
-                report_fail(rep, ri, r->out, "bl_where miss", 0);
-                return 0;
-            }
-            return 1;
-        }
-        return set_slot(slots, nslots, r->out, hits[r->nth], rep);
-    }
-    case GPWN_DRV_FIND_MASK: {
-        if (!r->out || !r->in || !r->pat || !r->bmask || !r->plen)
-            goto bad_rule;
-        gpwn_slot *in = NULL;
-        if (!need_slot(slots, nslots, r->in, ri, req, rep, &in))
-            return req ? 0 : 1;
-        size_t flen = rule_flen((void *)in->addr, span, isa);
-        void *hit = fn_find_mask((void *)in->addr, flen, r->pat, r->bmask, r->plen);
-        if (!hit) {
-            if (req) {
-                report_fail(rep, ri, r->out, "find_mask miss", 0);
-                return 0;
-            }
-            return 1;
-        }
-        return set_slot(slots, nslots, r->out, (uintptr_t)hit, rep);
-    }
-    case GPWN_DRV_DATA_REF: {
-        if (!r->out || !r->in)
-            goto bad_rule;
-        gpwn_slot *in = NULL;
-        if (!need_slot(slots, nslots, r->in, ri, req, rep, &in))
-            return req ? 0 : 1;
-        size_t flen = fn_span((void *)in->addr, span, isa);
-        if (!flen) {
-            if (req) {
-                report_fail(rep, ri, r->out, "no fn span", 0);
-                return 0;
-            }
-            return 1;
-        }
-        gpwn_xref refs[64];
-        size_t nr = fn_data_refs((void *)in->addr, flen, isa, refs, 64);
-        if (r->nth >= nr) {
-            if (req) {
-                report_fail(rep, ri, r->out, "data_ref miss", 0);
-                return 0;
-            }
-            return 1;
-        }
-        return set_slot(slots, nslots, r->out, (uintptr_t)refs[r->nth].target, rep);
-    }
-    case GPWN_DRV_STR_WITH: {
-        if (!r->out || !r->str || !r->str2)
-            goto bad_rule;
-        int sf = r->str_flags ? r->str_flags : (GPWN_STR_NUL | GPWN_STR_RODATA);
-        unsigned kinds = r->xref_kinds ? r->xref_kinds : GPWN_XREF_DATA;
-        gpwn_xref hits[8];
-        size_t nh = str_xref_with(ctx->lib, r->str, r->str2, sf, kinds, hits, 8);
-        if (!nh) {
-            if (req) {
-                report_fail(rep, ri, r->out, "str_with miss", 0);
-                return 0;
-            }
-            return 1;
-        }
-        if (nh > 1 && uniq) {
-            report_multi(slots, nslots, rep, ri, r->out, "multi str_with");
-            return 0;
-        }
-        void *addr = hits[0].site;
-        if (r->flags & GPWN_DRV_F_FN) {
-            void *fn = fn_start(addr, back, isa);
-            if (!fn) {
-                if (req) {
-                    report_fail(rep, ri, r->out, "fn_start miss", 0);
-                    return 0;
-                }
-                return 1;
-            }
-            addr = fn;
-        }
-        return set_slot(slots, nslots, r->out, (uintptr_t)addr, rep);
-    }
-    case GPWN_DRV_BL_CALLER: {
-        if (!r->out || !r->in || !ctx->lib)
-            goto bad_rule;
-        gpwn_slot *in = NULL;
-        if (!need_slot(slots, nslots, r->in, ri, req, rep, &in))
-            return req ? 0 : 1;
-        gpwn_fn_pred pred;
-        memset(&pred, 0, sizeof(pred));
-        pred.size_min = r->size_min;
-        pred.size_max = r->size_max;
-        pred.pat = r->pat;
-        pred.plen = r->plen;
-        pred.bmask = r->bmask;
-        pred.pat_entry = (r->flags & GPWN_DRV_F_ENTRY) ? 1 : 0;
-        pred.pat_off = r->pat_off;
-        pred.match_imm = r->match_imm;
-        pred.rd = r->rd;
-        pred.imm = r->imm;
-        if (r->str) {
-            gpwn_slot *must = slot_find(slots, nslots, r->str);
-            if (must && must->addr)
-                pred.must_ref = must->addr;
-        }
-        unsigned kinds = r->xref_kinds ? r->xref_kinds : GPWN_XREF_BL;
-        gpwn_xref xrs[64];
-        size_t nx = xref_n(ctx->lib, (void *)in->addr, kinds, xrs, 64);
-        uintptr_t hits[32];
-        size_t nh = 0;
-        size_t back = r->max_back ? r->max_back : (ctx->max_back ? ctx->max_back : 0x1000);
-        for (size_t i = 0; i < nx && nh < 32; i++) {
-            void *start = fn_start(xrs[i].site, back, isa);
-            if (!start)
-                start = xrs[i].site;
-            uintptr_t a = (uintptr_t)start;
-            int dup = 0;
-            for (size_t j = 0; j < nh; j++) {
-                if (hits[j] == a) {
-                    dup = 1;
-                    break;
-                }
-            }
-            if (dup)
-                continue;
-            if (!fn_match(start, isa, &pred))
-                continue;
-            hits[nh++] = a;
-        }
-        if (uniq && nh > 1) {
-            report_multi(slots, nslots, rep, ri, r->out, "multi bl_caller");
-            return 0;
-        }
-        if (r->nth >= nh) {
-            if (req) {
-                report_fail(rep, ri, r->out,
-                    nx == 0 ? "bl_caller no xref" : "bl_caller miss", 0);
-                return 0;
-            }
-            return 1;
-        }
-        return set_slot(slots, nslots, r->out, hits[r->nth], rep);
-    }
-    case GPWN_DRV_VT_PICK: {
-        if (!r->out || !r->in)
-            goto bad_rule;
-        gpwn_slot *in = NULL;
-        if (!need_slot(slots, nslots, r->in, ri, req, rep, &in))
-            return req ? 0 : 1;
-        gpwn_fn_pred pred;
-        memset(&pred, 0, sizeof(pred));
-        pred.size_min = r->size_min;
-        pred.size_max = r->size_max;
-        if (r->flags & GPWN_DRV_F_PROL)
-            pred.prologue = 1;
-        pred.pat = r->pat;
-        pred.plen = r->plen;
-        pred.bmask = r->bmask;
-        pred.u32 = r->u32;
-        pred.umask = r->mask;
-        pred.pat_entry = (r->flags & GPWN_DRV_F_ENTRY) ? 1 : 0;
-        pred.pat_off = r->pat_off;
-        pred.match_imm = r->match_imm;
-        pred.rd = r->rd;
-        pred.imm = r->imm;
-        uintptr_t hit = uniq
-            ? vt_pick_unique(in->addr, &pred, ctx->lib, isa)
-            : vt_pick(in->addr, &pred, r->nth, ctx->lib, isa);
-        if (!hit) {
-            if (uniq && req) {
-                unsigned cnt = 0;
-                while (cnt < 2 && vt_pick(in->addr, &pred, cnt, ctx->lib, isa))
-                    cnt++;
-                if (cnt > 1) {
-                    report_multi(slots, nslots, rep, ri, r->out, "vt_pick multi");
-                    return 0;
-                }
-            }
-            if (req) {
-                report_fail(rep, ri, r->out, "vt_pick miss", 0);
-                return 0;
-            }
-            return 1;
-        }
-        return set_slot(slots, nslots, r->out, hit, rep);
-    }
+}
+
+static int apply_rule(const rule_run *run) {
+    const gpwn_derive_rule *r = run->r;
+    if (!rule_has_args(run->ctx, r))
+        return fail_bad_rule(run);
+
+    switch (r->op) {
+    case GPWN_DRV_SET:
+        return apply_set(run);
+    case GPWN_DRV_STR_XREF:
+        return apply_str_xref(run);
+    case GPWN_DRV_STR_WITH:
+        return apply_str_with(run);
+    case GPWN_DRV_BYTE_PAT:
+        return apply_byte_pat(run);
     default:
         break;
     }
-
-bad_rule:
-    report_fail(rep, ri, r->out, "bad rule", 0);
-    return 0;
+    uintptr_t in = slot_get(run->slots, run->nslots, r->in);
+    if (!in)
+        return miss_slot(run, r->in, "empty in");
+    return apply_from_in(run, (void *)in);
 }
 
 GPWNAPI int derive_run(const gpwn_derive_ctx *ctx,
@@ -838,11 +523,13 @@ GPWNAPI int derive_run(const gpwn_derive_ctx *ctx,
         (void)xref_cache(ctx->lib);
 
     for (size_t i = 0; i < nrules; i++) {
-        if (!apply_rule(ctx, isa, slots, nslots, &rules[i], (unsigned)i, rep)) {
-            rep->ok = 0;
-            return 1;
-        }
-        if (!rep->ok)
+        rule_run run = {
+            .ctx = ctx, .r = &rules[i], .ri = (unsigned)i, .isa = isa,
+            .slots = slots, .nslots = nslots, .rep = rep,
+            .span = rule_span(ctx, rules[i].max_fwd),
+            .back = rule_back(ctx, rules[i].max_back),
+        };
+        if (!apply_rule(&run))
             return 1;
     }
 
@@ -850,7 +537,8 @@ GPWNAPI int derive_run(const gpwn_derive_ctx *ctx,
         if ((slots[i].flags & GPWN_SLOT_REQ) && !slots[i].addr) {
             slots[i].flags |= GPWN_SLOT_MISS;
             report_fail(rep, (unsigned)nrules, slots[i].name,
-                "required empty", 0);
+                "required empty");
+            rep->missed++;
             return 1;
         }
     }

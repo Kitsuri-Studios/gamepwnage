@@ -95,6 +95,7 @@ typedef struct {
 
 typedef struct plt_reg {
     plthook_handle *h;
+    gpwn_slots slots; // a restored slot has a NULL ptr
     struct plt_reg *next;
 } plt_reg;
 
@@ -107,10 +108,8 @@ static int elf_name_matches(const char *name, const char *want)
         return 0;
     size_t want_len = strlen(want);
     size_t name_len = strlen(name);
-    if (name_len >= want_len
-        && strcmp(name + name_len - want_len, want) == 0)
-        return 1;
-    return strcmp(name, want) == 0;
+    return name_len >= want_len
+        && memcmp(name + name_len - want_len, want, want_len) == 0;
 }
 
 static void elf_fill(gpwn_elf *e, const struct dl_phdr_info *info)
@@ -343,20 +342,25 @@ static int reloc_is_glob_dat(unsigned int type)
 #endif
 }
 
-static int slot_add(gpwn_slots *slots, void **ptr, void *saved, int lazy)
+/* every slot past PLT_MAX_SLOTS is left alone */
+static void slot_add(gpwn_slots *slots, void **ptr, void *saved, int lazy)
 {
+    if (slots->n >= PLT_MAX_SLOTS)
+        return;
     for (size_t i = 0; i < slots->n; i++) {
         if (slots->v[i].ptr == ptr)
-            return 1;
+            return;
     }
-    if (slots->n >= PLT_MAX_SLOTS)
-        return 1;
-    slots->v[slots->n].ptr = ptr;
-    slots->v[slots->n].saved = saved;
-    slots->v[slots->n].restore = saved;
-    slots->v[slots->n].lazy = lazy;
-    slots->n++;
-    return 1;
+    slots->v[slots->n++] = (gpwn_slot){
+        .ptr = ptr, .saved = saved, .restore = saved, .lazy = lazy,
+    };
+}
+
+/* "name" or "name@version" */
+static int sym_name_is(const char *name, const char *want, size_t want_len)
+{
+    return strncmp(name, want, want_len) == 0
+        && (name[want_len] == '\0' || name[want_len] == '@');
 }
 
 static int reltab_collect(const gpwn_elf *e, const gpwn_symctx *sc,
@@ -380,18 +384,11 @@ static int reltab_collect(const gpwn_elf *e, const gpwn_symctx *sc,
         size_t sym_idx = (size_t)GPWN_R_SYM(info);
         if (!sym_idx)
             continue;
-        const ElfW(Sym) *sym = sym_at(sc, sym_idx);
-        if (!sym)
-            continue;
-        const char *name = sym_name(sc, sym);
-        if (!name)
-            continue;
-        if (strcmp(name, symname) != 0) {
-            if (strncmp(name, symname, want_len) != 0
-                || name[want_len] != '@')
-                continue;
-        }
         if (!lazy && !reloc_is_glob_dat((unsigned int)GPWN_R_TYPE(info)))
+            continue;
+        const ElfW(Sym) *sym = sym_at(sc, sym_idx);
+        const char *name = sym ? sym_name(sc, sym) : 0;
+        if (!name || !sym_name_is(name, symname, want_len))
             continue;
 
         uintptr_t slot_addr = (uintptr_t)e->base + (uintptr_t)off;
@@ -403,7 +400,41 @@ static int reltab_collect(const gpwn_elf *e, const gpwn_symctx *sc,
         void *saved = 0;
         if (!read_mem(&saved, ptr, sizeof(saved)))
             return 0;
-        if (!slot_add(slots, ptr, saved, lazy))
+        slot_add(slots, ptr, saved, lazy);
+    }
+    return 1;
+}
+
+static int collect_slots(const gpwn_elf *elf, const gpwn_elf_dyn *dyn,
+    const char *symname, gpwn_slots *slots)
+{
+    const gpwn_symctx sc = {
+        .elf = elf,
+        .tab = (const ElfW(Sym) *)dyn->symtab,
+        .str = (const char *)dyn->strtab,
+        .str_end = dyn->str_end,
+    };
+    const struct {
+        ElfW(Addr) addr;
+        size_t size;
+        int rela;
+        int lazy;
+    } tables[] = {
+        { dyn->rela, dyn->rela_size, 1, 0 },
+        { dyn->rel, dyn->rel_size, 0, 0 },
+        { dyn->jmprel, dyn->jmprel_size, dyn->jmprel_rela, 1 },
+    };
+
+    for (size_t i = 0; i < sizeof(tables) / sizeof(tables[0]); i++) {
+        if (!tables[i].addr)
+            continue;
+        const gpwn_reltab rt = {
+            .base = (const uint8_t *)tables[i].addr,
+            .count = tables[i].size
+                / (tables[i].rela ? sizeof(ElfW(Rela)) : sizeof(ElfW(Rel))),
+            .rela = tables[i].rela,
+        };
+        if (!reltab_collect(elf, &sc, &rt, symname, tables[i].lazy, slots))
             return 0;
     }
     return 1;
@@ -418,13 +449,12 @@ static int installed_value(void *v)
     return 0;
 }
 
-static int reg_valid(plthook_handle *h)
+static plt_reg *reg_find(const plthook_handle *h)
 {
-    for (plt_reg *r = plt_active; r; r = r->next) {
-        if (r->h == h)
-            return 1;
-    }
-    return 0;
+    plt_reg *r = plt_active;
+    while (r && r->h != h)
+        r = r->next;
+    return r;
 }
 
 static void reg_drop(plthook_handle *h)
@@ -439,11 +469,98 @@ static void reg_drop(plthook_handle *h)
     }
 }
 
-static int restore_slot(void **slot, void *original, void *installed)
+static bool restore_slots(gpwn_slots *slots, void *installed)
 {
-    if (!slot || !installed)
+    bool ok = true;
+    for (size_t i = 0; i < slots->n; i++) {
+        gpwn_slot *s = &slots->v[i];
+        if (!s->ptr)
+            continue;
+        if (write_mem_expect(s->ptr, &s->restore, sizeof(s->restore),
+                &installed))
+            s->ptr = 0;
+        else
+            ok = false;
+    }
+    return ok;
+}
+
+/* Fills in what each slot must hold after unhook. Returns the original to
+ * publish, NULL when a slot cannot be resolved. */
+static void *resolve_slots(const gpwn_elf *elf, const char *libname,
+    const char *symname, gpwn_slots *slots)
+{
+    // dlsym gives the real target while a lazy JUMP_SLOT still holds the stub
+    void *dlh;
+    if (libname)
+        dlh = dlopen(elf->name[0] ? elf->name : libname,
+            RTLD_NOLOAD | RTLD_LAZY);
+    else
+        dlh = dlopen(NULL, RTLD_LAZY);
+    void *mod_sym = dlh ? dlsym(dlh, symname) : 0;
+    if (dlh)
+        dlclose(dlh);
+    void *def_sym = dlsym(RTLD_DEFAULT, symname);
+    void *resolved = def_sym ? def_sym : mod_sym;
+
+    void *published = 0;
+    for (size_t i = 0; i < slots->n; i++) {
+        gpwn_slot *s = &slots->v[i];
+        void *cur = s->saved;
+        int is_unresolved_stub = s->lazy && resolved
+            && cur != mod_sym && cur != def_sym
+            && elf_exec(elf, (uintptr_t)cur)
+            && !installed_value(cur);
+        s->restore = !cur || is_unresolved_stub ? resolved : cur;
+        if (!s->restore)
+            return 0;
+        if (!published || s->lazy)
+            published = s->restore;
+    }
+    return published;
+}
+
+static int patch_slots(const gpwn_slots *slots, void *installed)
+{
+    for (size_t i = 0; i < slots->n; i++) {
+        if (write_mem(slots->v[i].ptr, &installed, sizeof(installed)))
+            continue;
+        while (i-- > 0) {
+            void *saved = slots->v[i].saved;
+            write_mem(slots->v[i].ptr, &saved, sizeof(saved));
+        }
         return 0;
-    return write_mem_expect(slot, &original, sizeof(original), &installed);
+    }
+    return 1;
+}
+
+static plthook_handle *install_locked(const gpwn_slots *slots, void *fake)
+{
+    plthook_handle *handle = calloc(1, sizeof(*handle));
+    plt_reg *reg = calloc(1, sizeof(*reg));
+    if (!handle || !reg)
+        goto fail;
+    handle->addr = slots->v[0].ptr;
+    handle->original = slots->v[0].restore;
+    if (slots->n > 1) {
+        handle->addr2 = slots->v[1].ptr;
+        handle->original2 = slots->v[1].restore;
+    }
+    handle->installed = pac_strip(fake);
+    if (!patch_slots(slots, handle->installed)) {
+        GPWN_LOG("hook_plt() failed : write_mem() failed\n");
+        goto fail;
+    }
+    reg->h = handle;
+    reg->slots = *slots;
+    reg->next = plt_active;
+    plt_active = reg;
+    return handle;
+
+fail:
+    free(handle);
+    free(reg);
+    return 0;
 }
 
 GPWNAPI plthook_handle *hook_plt(
@@ -452,16 +569,15 @@ GPWNAPI plthook_handle *hook_plt(
 ) {
     gpwn_elf elf;
     gpwn_elf_dyn dyn;
-    gpwn_slots slots;
-    plthook_handle *handle = 0;
-    plt_reg *reg = 0;
+    gpwn_slots slots = { .n = 0 };
 
     if (!symname || !*symname || !fake) {
         GPWN_LOG("hook_plt() failed : bad args\n");
         return 0;
     }
-    memset(&slots, 0, sizeof(slots));
-    if (!elf_find(libname && *libname ? libname : 0, &elf)) {
+    if (libname && !*libname)
+        libname = 0;
+    if (!elf_find(libname, &elf)) {
         GPWN_LOG("hook_plt() failed : no module \"%s\"\n",
             libname ? libname : "(main)");
         return 0;
@@ -470,123 +586,22 @@ GPWNAPI plthook_handle *hook_plt(
         GPWN_LOG("hook_plt() failed : malformed dynamic tables\n");
         return 0;
     }
-
-    gpwn_symctx sc;
-    sc.elf = &elf;
-    sc.tab = (const ElfW(Sym) *)dyn.symtab;
-    sc.str = (const char *)dyn.strtab;
-    sc.str_end = dyn.str_end;
-
-    gpwn_reltab rt;
-    if (dyn.rela && dyn.rela_size) {
-        rt.base = (const uint8_t *)dyn.rela;
-        rt.count = dyn.rela_size / sizeof(ElfW(Rela));
-        rt.rela = 1;
-        if (!reltab_collect(&elf, &sc, &rt, symname, 0, &slots))
-            return 0;
-    }
-    if (dyn.rel && dyn.rel_size) {
-        rt.base = (const uint8_t *)dyn.rel;
-        rt.count = dyn.rel_size / sizeof(ElfW(Rel));
-        rt.rela = 0;
-        if (!reltab_collect(&elf, &sc, &rt, symname, 0, &slots))
-            return 0;
-    }
-    if (dyn.jmprel && dyn.jmprel_size) {
-        rt.base = (const uint8_t *)dyn.jmprel;
-        rt.count = dyn.jmprel_size
-            / (dyn.jmprel_rela ? sizeof(ElfW(Rela)) : sizeof(ElfW(Rel)));
-        rt.rela = dyn.jmprel_rela;
-        if (!reltab_collect(&elf, &sc, &rt, symname, 1, &slots))
-            return 0;
-    }
-    if (!slots.n) {
+    if (!collect_slots(&elf, &dyn, symname, &slots) || !slots.n) {
         GPWN_LOG("hook_plt() failed : no such symbol as"
             " \"%s\" in \"%s\"\n", symname, libname ? libname : "(main)");
         return 0;
     }
 
     pthread_mutex_lock(&plt_mtx);
-
-    // dlsym gives the real target while a lazy JUMP_SLOT still holds the stub
-    void *dlh;
-    if (libname && *libname) {
-        const char *open_name = elf.name[0] ? elf.name : libname;
-        dlh = dlopen(open_name, RTLD_NOLOAD | RTLD_LAZY);
+    plthook_handle *handle = 0;
+    void *published = resolve_slots(&elf, libname, symname, &slots);
+    if (published) {
+        handle = install_locked(&slots, fake);
     } else {
-        dlh = dlopen(NULL, RTLD_LAZY);
+        GPWN_LOG("hook_plt() failed : cannot resolve \"%s\"\n", symname);
     }
-    void *mod_sym = dlh ? dlsym(dlh, symname) : 0;
-    if (dlh)
-        dlclose(dlh);
-    void *def_sym = dlsym(RTLD_DEFAULT, symname);
-    void *resolved = def_sym ? def_sym : mod_sym;
-
-    void *published = 0;
-    for (size_t i = 0; i < slots.n; i++) {
-        gpwn_slot *s = &slots.v[i];
-        void *cur = s->saved;
-        void *use = cur;
-        if (s->lazy) {
-            int lazy = cur && resolved && cur != resolved
-                && cur != mod_sym && cur != def_sym
-                && elf_exec(&elf, (uintptr_t)cur)
-                && !installed_value(cur);
-            if (lazy)
-                use = resolved;
-            else if (!cur)
-                use = resolved;
-        } else if (!cur) {
-            use = resolved;
-        }
-        if (!use) {
-            pthread_mutex_unlock(&plt_mtx);
-            GPWN_LOG("hook_plt() failed : cannot resolve \"%s\"\n", symname);
-            return 0;
-        }
-        s->restore = use;
-        if (!published || s->lazy)
-            published = use;
-    }
-
-    handle = calloc(1, sizeof(*handle));
-    reg = calloc(1, sizeof(*reg));
-    if (!handle || !reg) {
-        free(handle);
-        free(reg);
-        pthread_mutex_unlock(&plt_mtx);
-        return 0;
-    }
-    handle->addr = slots.v[0].ptr;
-    handle->original = slots.v[0].restore;
-    if (slots.n > 1) {
-        handle->addr2 = slots.v[1].ptr;
-        handle->original2 = slots.v[1].restore;
-    }
-    handle->installed = pac_strip(fake);
-
-    void *installed = handle->installed;
-    size_t written = 0;
-    for (size_t i = 0; i < slots.n; i++) {
-        if (!write_mem(slots.v[i].ptr, &installed, sizeof(installed)))
-            break;
-        written++;
-    }
-    if (written < slots.n) {
-        for (size_t i = 0; i < written; i++)
-            write_mem(slots.v[i].ptr, &slots.v[i].saved, sizeof(void *));
-        free(handle);
-        free(reg);
-        pthread_mutex_unlock(&plt_mtx);
-        GPWN_LOG("hook_plt() failed : write_mem() failed\n");
-        return 0;
-    }
-
-    reg->h = handle;
-    reg->next = plt_active;
-    plt_active = reg;
-    if (original)
-        *original = published ? published : handle->original;
+    if (handle && original)
+        *original = published;
     pthread_mutex_unlock(&plt_mtx);
     return handle;
 }
@@ -596,23 +611,8 @@ GPWNAPI bool rm_hook_plt_ex(plthook_handle *handle)
     if (!handle)
         return false;
     pthread_mutex_lock(&plt_mtx);
-    if (!reg_valid(handle)) {
-        pthread_mutex_unlock(&plt_mtx);
-        return false;
-    }
-    bool ok = true;
-    if (handle->addr) {
-        if (restore_slot(handle->addr, handle->original, handle->installed))
-            handle->addr = 0;
-        else
-            ok = false;
-    }
-    if (handle->addr2) {
-        if (restore_slot(handle->addr2, handle->original2, handle->installed))
-            handle->addr2 = 0;
-        else
-            ok = false;
-    }
+    plt_reg *reg = reg_find(handle);
+    bool ok = reg && restore_slots(&reg->slots, handle->installed);
     if (ok) {
         reg_drop(handle);
         free(handle);

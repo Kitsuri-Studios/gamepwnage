@@ -24,6 +24,7 @@ extern "C" {
 GPWNAPI bool multi_supported(void);
 
 // install or append a hook that can share one site with other hooks
+// NULL when no jump fits, such as in a function shorter than the jump
 GPWNAPI hook_handle *multi_hook(void *address, void *fake,
     void **original_func, int flags);
 

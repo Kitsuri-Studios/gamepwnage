@@ -18,7 +18,7 @@
 #include <arm_neon.h>
 #endif
 
-#include "proc.h"
+#include "proc_maps.h"
 #include "xref.h"
 #include "extras.h"
 #include "fnwalk.h"
@@ -511,21 +511,24 @@ static int xref_build_locked(const char *libname) {
     xref_drop_locked();
     if (isa_host() != GPWN_ISA_AARCH64)
         return 0;
-    proc_map *maps = NULL;
     unsigned int nmaps = 0;
-    if (!get_lib_maps(libname, &maps, &nmaps))
+    proc_map *maps = lib_maps_copy(libname, &nmaps);
+    if (!maps)
         return 0;
-    for (unsigned int i = 0; i < nmaps; i++) {
+    int ok = 1;
+    for (unsigned int i = 0; i < nmaps && ok; i++) {
         if (!(maps[i].prot & PROT_EXEC))
             continue;
         size_t len = maps[i].end - maps[i].start;
         if (len < 4)
             continue;
-        if (!xref_index_a64((const uint32_t *)(uintptr_t)maps[i].start,
-                len / 4, maps[i].start)) {
-            xref_drop_locked();
-            return 0;
-        }
+        ok = xref_index_a64((const uint32_t *)(uintptr_t)maps[i].start,
+            len / 4, maps[i].start);
+    }
+    free(maps);
+    if (!ok) {
+        xref_drop_locked();
+        return 0;
     }
     if (g_rx_n)
         xref_sort(g_rx, g_rx_n);
@@ -569,24 +572,9 @@ static int map_ok_str(const proc_map *m, int pass_rodata) {
     return 1;
 }
 
-static void *find_str_maps(const char *libname, const char *str,
-    int flags, void *after, void **out, size_t max, size_t *filled) {
-    if (filled)
-        *filled = 0;
-    if (!str)
-        return NULL;
-    flags = str_flags_norm(flags);
-    size_t nlen = strlen(str);
-    if (flags & GPWN_STR_NUL)
-        nlen += 1;
-    if (!nlen)
-        return NULL;
-
-    proc_map *maps = NULL;
-    unsigned int map_count = 0;
-    if (!get_lib_maps(libname, &maps, &map_count))
-        return NULL;
-
+static void *find_str_in_maps(const proc_map *maps, unsigned int map_count,
+    const char *str, size_t nlen, int flags, void *after, void **out,
+    size_t max, size_t *filled) {
     int want_ro = (flags & GPWN_STR_RODATA) && !(flags & GPWN_STR_ANY_READ);
     int passes = want_ro ? 2 : 1;
     void *first = NULL;
@@ -633,6 +621,29 @@ static void *find_str_maps(const char *libname, const char *str,
     return first;
 }
 
+static void *find_str_maps(const char *libname, const char *str,
+    int flags, void *after, void **out, size_t max, size_t *filled) {
+    if (filled)
+        *filled = 0;
+    if (!str)
+        return NULL;
+    flags = str_flags_norm(flags);
+    size_t nlen = strlen(str);
+    if (flags & GPWN_STR_NUL)
+        nlen += 1;
+    if (!nlen)
+        return NULL;
+
+    unsigned int map_count = 0;
+    proc_map *maps = lib_maps_copy(libname, &map_count);
+    if (!maps)
+        return NULL;
+    void *first = find_str_in_maps(maps, map_count, str, nlen, flags, after,
+        out, max, filled);
+    free(maps);
+    return first;
+}
+
 GPWNAPI void *find_str(const char *libname, const char *str, int flags) {
     return find_str_maps(libname, str, flags, NULL, NULL, 0, NULL);
 }
@@ -651,262 +662,198 @@ GPWNAPI size_t find_str_n(const char *libname, const char *str,
     return n;
 }
 
-static int push_xref(gpwn_xref *out, size_t max, size_t *n,
-    void *site, void *target, unsigned kind) {
-    if (*n >= max)
-        return 0;
-    out[*n].site = site;
-    out[*n].target = target;
-    out[*n].kind = kind;
-    (*n)++;
-    return 1;
+typedef struct {
+    uintptr_t target;
+    unsigned kinds;
+    gpwn_xref *out;
+    size_t max;
+    size_t n;
+} xref_hits;
+
+static void add_hit(xref_hits *h, uintptr_t site, unsigned kind) {
+    if (!(h->kinds & kind) || h->n >= h->max)
+        return;
+    h->out[h->n].site = (void *)site;
+    h->out[h->n].target = (void *)h->target;
+    h->out[h->n].kind = kind;
+    h->n++;
 }
 
-static size_t xref_scan_a64(const uint32_t *code, size_t ninsn,
-    uintptr_t code_va, uintptr_t target, unsigned kinds,
-    gpwn_xref *out, size_t max) {
-    size_t n = 0;
-    if (!code || !ninsn)
-        return 0;
-    uintptr_t tgt_page = target & ~0xfffull;
-    uintptr_t tgt_lo = target & 0xfffull;
+static void add_if_target(xref_hits *h, uintptr_t dst, uintptr_t site,
+    unsigned kind) {
+    if (dst == h->target)
+        add_hit(h, site, kind);
+}
 
-    for (size_t i = 0; i < ninsn; i++) {
+static unsigned follow_adrp_a64(const uint32_t *code, size_t ninsn, size_t at,
+    uintptr_t target, unsigned kinds) {
+    unsigned rd = a64_rd(code[at]);
+    uintptr_t page = target & ~(uintptr_t)0xfff;
+    size_t end = at + 1 + GPWN_XREF_FOLLOW;
+    if (end > ninsn)
+        end = ninsn;
+    for (size_t i = at + 1; i < end; i++) {
         uint32_t inst = code[i];
-        uintptr_t pc = code_va + i * 4u;
-
-        if ((kinds & GPWN_XREF_ADR) && a64_is_adr(inst)
-            && a64_adr_target(inst, pc) == target) {
-            if (!push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                    (void *)(uintptr_t)target, GPWN_XREF_ADR))
-                return n;
-        }
-
-        if ((kinds & (GPWN_XREF_ADRP_ADD | GPWN_XREF_ADRP_LDR))
-            && a64_is_adrp(inst)
-            && a64_adrp_page(inst, pc) == tgt_page) {
-            unsigned rd = a64_rd(inst);
-            size_t lim = i + 1 + GPWN_XREF_FOLLOW;
-            if (lim > ninsn)
-                lim = ninsn;
-            for (size_t j = i + 1; j < lim; j++) {
-                uint32_t ninst = code[j];
-                if (a64_rn(ninst) != rd)
-                    continue;
-                if ((kinds & GPWN_XREF_ADRP_ADD) && a64_is_add_imm(ninst)
-                    && a64_add_imm12(ninst) == tgt_lo) {
-                    if (!push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                            (void *)(uintptr_t)target, GPWN_XREF_ADRP_ADD))
-                        return n;
-                    break;
-                }
-                if (kinds & GPWN_XREF_ADRP_LDR) {
-                    unsigned imm = a64_ldr_uoff_imm12(ninst);
-                    int hit = 0;
-                    if (a64_is_ldr_uoff64(ninst)
-                        && tgt_page + ((uintptr_t)imm << 3) == target)
-                        hit = 1;
-                    else if (a64_is_ldr_uoff32(ninst)
-                        && tgt_page + ((uintptr_t)imm << 2) == target)
-                        hit = 1;
-                    if (hit) {
-                        if (!push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                                (void *)(uintptr_t)target, GPWN_XREF_ADRP_LDR))
-                            return n;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if ((kinds & GPWN_XREF_LDR_LIT) && a64_is_ldr_lit(inst)
-            && a64_ldr_lit_target(inst, pc) == target) {
-            if (!push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                    (void *)(uintptr_t)target, GPWN_XREF_LDR_LIT))
-                return n;
-        }
-
-        if ((kinds & GPWN_XREF_BL) && a64_is_bl(inst)
-            && a64_b_bl_target(inst, pc) == target) {
-            if (!push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                    (void *)(uintptr_t)target, GPWN_XREF_BL))
-                return n;
-        }
-
-        if (kinds & GPWN_XREF_B) {
-            int hit = 0;
-            if (a64_is_b(inst) && a64_b_bl_target(inst, pc) == target)
-                hit = 1;
-            else if (a64_is_b_cond(inst)
-                && a64_b_cond_target(inst, pc) == target)
-                hit = 1;
-            else if (a64_is_cbz(inst)
-                && a64_cbz_target(inst, pc) == target)
-                hit = 1;
-            else if (a64_is_tbz(inst)
-                && a64_tbz_target(inst, pc) == target)
-                hit = 1;
-            if (hit && !push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                    (void *)(uintptr_t)target, GPWN_XREF_B))
-                return n;
-        }
-    }
-    return n;
-}
-
-static size_t xref_scan_a32(const uint32_t *code, size_t ninsn,
-    uintptr_t code_va, uintptr_t target, unsigned kinds,
-    gpwn_xref *out, size_t max) {
-    size_t n = 0;
-    for (size_t i = 0; i < ninsn; i++) {
-        uint32_t inst = code[i];
-        uintptr_t pc = code_va + i * 4u;
-        if ((kinds & GPWN_XREF_BL) && a32_is_bl(inst)
-            && a32_b_bl_target(inst, pc) == target) {
-            if (!push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                    (void *)(uintptr_t)target, GPWN_XREF_BL))
-                return n;
-        }
-        if ((kinds & GPWN_XREF_BL) && a32_is_blx_imm(inst)
-            && (a32_blx_imm_target(inst, pc) & ~1ull) == (target & ~1ull)) {
-            if (!push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                    (void *)(uintptr_t)target, GPWN_XREF_BL))
-                return n;
-        }
-        if ((kinds & GPWN_XREF_B) && a32_is_b_bl(inst) && !a32_is_bl(inst)
-            && a32_b_bl_target(inst, pc) == target) {
-            if (!push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                    (void *)(uintptr_t)target, GPWN_XREF_B))
-                return n;
-        }
-        if ((kinds & GPWN_XREF_LDR_LIT) && a32_is_ldr_lit(inst)
-            && a32_ldr_lit_target(inst, pc) == target) {
-            if (!push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                    (void *)(uintptr_t)target, GPWN_XREF_LDR_LIT))
-                return n;
-        }
-        if ((kinds & GPWN_XREF_ADR) && a32_is_adr(inst)
-            && a32_adr_target(inst, pc) == target) {
-            if (!push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                    (void *)(uintptr_t)target, GPWN_XREF_ADR))
-                return n;
-        }
-    }
-    return n;
-}
-
-static size_t xref_scan_thumb(const uint8_t *code, size_t len,
-    uintptr_t code_va, uintptr_t target, unsigned kinds,
-    gpwn_xref *out, size_t max) {
-    size_t n = 0;
-    for (size_t off = 0; off + 2 <= len; ) {
-        uint16_t hw1;
-        memcpy(&hw1, code + off, 2);
-        uintptr_t pc = code_va + off;
-        size_t ilen = thumb_len(hw1);
-
-        if (ilen == 2) {
-            if ((kinds & GPWN_XREF_ADR) && t16_is_adr(hw1)
-                && t16_adr_target(hw1, pc) == (target & ~1ull)) {
-                if (!push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                        (void *)(uintptr_t)target, GPWN_XREF_ADR))
-                    return n;
-            }
-            if ((kinds & GPWN_XREF_LDR_LIT) && t16_is_ldr_lit(hw1)
-                && t16_ldr_lit_target(hw1, pc) == (target & ~1ull)) {
-                if (!push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                        (void *)(uintptr_t)target, GPWN_XREF_LDR_LIT))
-                    return n;
-            }
-            if ((kinds & GPWN_XREF_B) && t16_is_b(hw1)
-                && (t16_b_target(hw1, pc) & ~1ull) == (target & ~1ull)) {
-                if (!push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                        (void *)(uintptr_t)target, GPWN_XREF_B))
-                    return n;
-            }
-            if ((kinds & GPWN_XREF_B) && t16_is_b_cond(hw1)
-                && (t16_b_cond_target(hw1, pc) & ~1ull) == (target & ~1ull)) {
-                if (!push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                        (void *)(uintptr_t)target, GPWN_XREF_B))
-                    return n;
-            }
-            if ((kinds & GPWN_XREF_B) && t16_is_cbz(hw1)
-                && (t16_cbz_target(hw1, pc) & ~1ull) == (target & ~1ull)) {
-                if (!push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                        (void *)(uintptr_t)target, GPWN_XREF_B))
-                    return n;
-            }
-            off += 2;
+        if (a64_rn(inst) != rd)
             continue;
-        }
-
-        if (off + 4 > len)
-            break;
-        uint16_t hw2;
-        memcpy(&hw2, code + off + 2, 2);
-        if ((kinds & GPWN_XREF_BL) && t32_is_bl(hw1, hw2)
-            && (t32_bl_target(hw1, hw2, pc) & ~1ull) == (target & ~1ull)) {
-            if (!push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                    (void *)(uintptr_t)target, GPWN_XREF_BL))
-                return n;
-        }
-        if ((kinds & GPWN_XREF_B) && t32_is_b(hw1, hw2)
-            && (t32_b_target(hw1, hw2, pc) & ~1ull) == (target & ~1ull)) {
-            if (!push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                    (void *)(uintptr_t)target, GPWN_XREF_B))
-                return n;
-        }
-        if ((kinds & GPWN_XREF_ADR) && t32_is_adr(hw1, hw2)
-            && t32_adr_target(hw1, hw2, pc) == (target & ~1ull)) {
-            if (!push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                    (void *)(uintptr_t)target, GPWN_XREF_ADR))
-                return n;
-        }
-        if ((kinds & GPWN_XREF_LDR_LIT) && t32_is_ldr_lit(hw1, hw2)
-            && t32_ldr_lit_target(hw1, hw2, pc) == (target & ~1ull)) {
-            if (!push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                    (void *)(uintptr_t)target, GPWN_XREF_LDR_LIT))
-                return n;
-        }
-        off += 4;
+        uintptr_t imm = a64_add_imm12(inst);
+        if ((kinds & GPWN_XREF_ADRP_ADD) && a64_is_add_imm(inst)
+            && page + imm == target)
+            return GPWN_XREF_ADRP_ADD;
+        if ((kinds & GPWN_XREF_ADRP_LDR)
+            && ((a64_is_ldr_uoff64(inst) && page + (imm << 3) == target)
+                || (a64_is_ldr_uoff32(inst) && page + (imm << 2) == target)))
+            return GPWN_XREF_ADRP_LDR;
     }
-    return n;
+    return 0;
 }
 
-static size_t xref_scan_x86(const uint8_t *code, size_t len,
-    uintptr_t code_va, uintptr_t target, unsigned kinds, int is_64,
-    gpwn_xref *out, size_t max) {
-    size_t n = 0;
-    for (size_t off = 0; off < len; ) {
+static void xref_scan_a64(const uint32_t *code, size_t ninsn,
+    uintptr_t code_va, xref_hits *h) {
+    uintptr_t target_page = h->target & ~(uintptr_t)0xfff;
+
+    for (size_t i = 0; i < ninsn && h->n < h->max; i++) {
+        uint32_t inst = code[i];
+        uintptr_t pc = code_va + i * 4u;
+
+        switch (inst >> 24) {
+        case 0x10: case 0x30: case 0x50: case 0x70: /* adr */
+            add_if_target(h, xref_adr(inst, pc), pc, GPWN_XREF_ADR);
+            break;
+        case 0x90: case 0xb0: case 0xd0: case 0xf0: /* adrp */
+            if (xref_page(inst, pc) == target_page)
+                add_hit(h, pc, follow_adrp_a64(code, ninsn, i, h->target,
+                    h->kinds));
+            break;
+        case 0x18: case 0x1c: case 0x58: case 0x5c:
+        case 0x98: case 0x9c: case 0xd8: case 0xdc: /* ldr literal */
+            add_if_target(h, xref_lit(inst, pc), pc, GPWN_XREF_LDR_LIT);
+            break;
+        case 0x94: case 0x95: case 0x96: case 0x97: /* bl */
+            add_if_target(h, xref_bl(inst, pc), pc, GPWN_XREF_BL);
+            break;
+        case 0x14: case 0x15: case 0x16: case 0x17: /* b */
+            add_if_target(h, xref_bl(inst, pc), pc, GPWN_XREF_B);
+            break;
+        case 0x54: /* b.cond */
+            if (a64_is_b_cond(inst))
+                add_if_target(h, xref_lit(inst, pc), pc, GPWN_XREF_B);
+            break;
+        case 0x34: case 0x35: case 0xb4: case 0xb5: /* cbz cbnz */
+            add_if_target(h, xref_lit(inst, pc), pc, GPWN_XREF_B);
+            break;
+        case 0x36: case 0x37: case 0xb6: case 0xb7: /* tbz tbnz */
+            add_if_target(h, a64_tbz_target(inst, pc), pc, GPWN_XREF_B);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+/* The A32 and Thumb decode predicates are out-of-line calls, so kinds is
+ * tested first. */
+static void xref_a32(uint32_t inst, uintptr_t pc, xref_hits *h) {
+    unsigned kinds = h->kinds;
+    if ((kinds & GPWN_XREF_BL) && a32_is_blx_imm(inst)) {
+        if ((a32_blx_imm_target(inst, pc) & ~(uintptr_t)1)
+            == (h->target & ~(uintptr_t)1))
+            add_hit(h, pc, GPWN_XREF_BL);
+    } else if ((kinds & (GPWN_XREF_BL | GPWN_XREF_B)) && a32_is_b_bl(inst)) {
+        add_if_target(h, a32_b_bl_target(inst, pc), pc,
+            a32_is_bl(inst) ? GPWN_XREF_BL : GPWN_XREF_B);
+    } else if ((kinds & GPWN_XREF_LDR_LIT) && a32_is_ldr_lit(inst)) {
+        add_if_target(h, a32_ldr_lit_target(inst, pc), pc,
+            GPWN_XREF_LDR_LIT);
+    } else if ((kinds & GPWN_XREF_ADR) && a32_is_adr(inst)) {
+        add_if_target(h, a32_adr_target(inst, pc), pc, GPWN_XREF_ADR);
+    }
+}
+
+static void xref_scan_a32(const uint32_t *code, size_t ninsn,
+    uintptr_t code_va, xref_hits *h) {
+    for (size_t i = 0; i < ninsn && h->n < h->max; i++)
+        xref_a32(code[i], code_va + i * 4u, h);
+}
+
+static void add_if_thumb_target(xref_hits *h, uintptr_t dst, uintptr_t site,
+    unsigned kind) {
+    if (dst == (h->target & ~(uintptr_t)1))
+        add_hit(h, site, kind);
+}
+
+static void xref_t16(uint16_t hw, uintptr_t pc, xref_hits *h) {
+    unsigned kinds = h->kinds;
+    if ((kinds & GPWN_XREF_ADR) && t16_is_adr(hw))
+        add_if_thumb_target(h, t16_adr_target(hw, pc), pc, GPWN_XREF_ADR);
+    else if ((kinds & GPWN_XREF_LDR_LIT) && t16_is_ldr_lit(hw))
+        add_if_thumb_target(h, t16_ldr_lit_target(hw, pc), pc,
+            GPWN_XREF_LDR_LIT);
+    if (!(kinds & GPWN_XREF_B))
+        return;
+    if (t16_is_b(hw))
+        add_if_thumb_target(h, t16_b_target(hw, pc) & ~(uintptr_t)1, pc,
+            GPWN_XREF_B);
+    else if (t16_is_b_cond(hw))
+        add_if_thumb_target(h, t16_b_cond_target(hw, pc) & ~(uintptr_t)1, pc,
+            GPWN_XREF_B);
+    else if (t16_is_cbz(hw))
+        add_if_thumb_target(h, t16_cbz_target(hw, pc) & ~(uintptr_t)1, pc,
+            GPWN_XREF_B);
+}
+
+static void xref_t32(uint16_t hw1, uint16_t hw2, uintptr_t pc, xref_hits *h) {
+    unsigned kinds = h->kinds;
+    if ((kinds & GPWN_XREF_BL) && t32_is_bl(hw1, hw2))
+        add_if_thumb_target(h, t32_bl_target(hw1, hw2, pc) & ~(uintptr_t)1,
+            pc, GPWN_XREF_BL);
+    else if ((kinds & GPWN_XREF_B) && t32_is_b(hw1, hw2))
+        add_if_thumb_target(h, t32_b_target(hw1, hw2, pc) & ~(uintptr_t)1,
+            pc, GPWN_XREF_B);
+    else if ((kinds & GPWN_XREF_ADR) && t32_is_adr(hw1, hw2))
+        add_if_thumb_target(h, t32_adr_target(hw1, hw2, pc), pc,
+            GPWN_XREF_ADR);
+    else if ((kinds & GPWN_XREF_LDR_LIT) && t32_is_ldr_lit(hw1, hw2))
+        add_if_thumb_target(h, t32_ldr_lit_target(hw1, hw2, pc), pc,
+            GPWN_XREF_LDR_LIT);
+}
+
+static void xref_scan_thumb(const uint8_t *code, size_t len,
+    uintptr_t code_va, xref_hits *h) {
+    for (size_t off = 0; off + 2 <= len && h->n < h->max; ) {
+        uint16_t hw1;
+        uint16_t hw2;
+        memcpy(&hw1, code + off, 2);
+        size_t insn_len = thumb_len(hw1);
+        if (off + insn_len > len)
+            break;
+        if (insn_len == 2) {
+            xref_t16(hw1, code_va + off, h);
+        } else {
+            memcpy(&hw2, code + off + 2, 2);
+            xref_t32(hw1, hw2, code_va + off, h);
+        }
+        off += insn_len;
+    }
+}
+
+static void xref_scan_x86(const uint8_t *code, size_t len,
+    uintptr_t code_va, int is_64, xref_hits *h) {
+    for (size_t off = 0; off < len && h->n < h->max; ) {
         gpwn_x86_insn insn;
         if (!x86_decode(code + off, len - off, is_64, &insn) || !insn.len) {
             off++;
             continue;
         }
         uintptr_t pc = code_va + off;
-        if (insn.has_rel32 && !insn.is_indirect) {
-            uintptr_t t = x86_rel_target(pc, insn.len, insn.rel32);
-            if (t == target) {
-                unsigned k = insn.is_call ? GPWN_XREF_BL
-                    : (insn.is_jmp || insn.is_jcc) ? GPWN_XREF_B : 0;
-                if (k && (kinds & k)) {
-                    if (!push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                            (void *)(uintptr_t)target, k))
-                        return n;
-                }
-            }
-        }
-        if ((kinds & GPWN_XREF_RIP) && insn.is_rip_rel) {
-            uintptr_t t = x86_rip_target(pc, insn.len, insn.rip_disp);
-            if (t == target) {
-                if (!push_xref(out, max, &n, (void *)(uintptr_t)pc,
-                        (void *)(uintptr_t)target, GPWN_XREF_RIP))
-                    return n;
-            }
-        }
+        if (insn.has_rel32 && !insn.is_indirect)
+            add_if_target(h, x86_rel_target(pc, insn.len, insn.rel32), pc,
+                insn.is_call ? GPWN_XREF_BL : GPWN_XREF_B);
+        if (insn.is_rip_rel)
+            add_if_target(h, x86_rip_target(pc, insn.len, insn.rip_disp), pc,
+                GPWN_XREF_RIP);
         off += insn.len;
     }
-    return n;
 }
 
 GPWNAPI size_t xref_buf(const void *code, size_t code_len, uintptr_t code_va,
@@ -917,37 +864,37 @@ GPWNAPI size_t xref_buf(const void *code, size_t code_len, uintptr_t code_va,
     if (isa == GPWN_ISA_HOST)
         isa = isa_host();
 
+    xref_hits hits = {
+        .target = target_va, .kinds = kinds, .out = out, .max = max,
+    };
     switch (isa) {
     case GPWN_ISA_AARCH64:
-        if (code_len < 4)
-            return 0;
-        return xref_scan_a64((const uint32_t *)code, code_len / 4,
-            code_va, target_va, kinds, out, max);
+        xref_scan_a64(code, code_len / 4, code_va, &hits);
+        break;
     case GPWN_ISA_ARM:
-        if (code_len < 4)
-            return 0;
-        return xref_scan_a32((const uint32_t *)code, code_len / 4,
-            code_va, target_va, kinds, out, max);
+        xref_scan_a32(code, code_len / 4, code_va, &hits);
+        break;
     case GPWN_ISA_THUMB:
-        return xref_scan_thumb((const uint8_t *)code, code_len,
-            code_va, target_va, kinds, out, max);
+        xref_scan_thumb(code, code_len, code_va, &hits);
+        break;
     case GPWN_ISA_X64:
-        return xref_scan_x86((const uint8_t *)code, code_len,
-            code_va, target_va, kinds, 1, out, max);
+        xref_scan_x86(code, code_len, code_va, 1, &hits);
+        break;
     case GPWN_ISA_X86:
-        return xref_scan_x86((const uint8_t *)code, code_len,
-            code_va, target_va, kinds, 0, out, max);
+        xref_scan_x86(code, code_len, code_va, 0, &hits);
+        break;
     default:
-        return 0;
+        break;
     }
+    return hits.n;
 }
 
 static size_t xref_live_scan(const char *libname, uintptr_t target,
     unsigned kinds, gpwn_xref *out, size_t max) {
     gpwn_isa isa = isa_host();
-    proc_map *maps = NULL;
     unsigned int map_count = 0;
-    if (!get_lib_maps(libname, &maps, &map_count))
+    proc_map *maps = lib_maps_copy(libname, &map_count);
+    if (!maps)
         return 0;
     size_t total = 0;
     for (unsigned int i = 0; i < map_count && total < max; i++) {
@@ -957,6 +904,7 @@ static size_t xref_live_scan(const char *libname, uintptr_t target,
         total += xref_buf((void *)maps[i].start, len, maps[i].start,
             target, kinds, isa, out + total, max - total);
     }
+    free(maps);
     return total;
 }
 
@@ -1025,6 +973,48 @@ GPWNAPI void *xref_first(const char *libname, void *target, unsigned kinds) {
     return hit.site;
 }
 
+static void *found_adr(uintptr_t at, uintptr_t target, uintptr_t *out_tgt) {
+    if (out_tgt)
+        *out_tgt = target;
+    return (void *)at;
+}
+
+static void *adr_back_words(uintptr_t site, size_t max_back,
+    uintptr_t map_start, int (*is_adr)(uint32_t), uintptr_t (*adr_target)(uint32_t, uintptr_t),
+    uintptr_t *out_tgt) {
+    size_t n = max_back >= 4 ? max_back / 4 : 64;
+    uintptr_t at = site & ~(uintptr_t)3;
+    while (n-- && at - map_start >= 4) {
+        uint32_t inst;
+        at -= 4;
+        memcpy(&inst, (const void *)at, 4);
+        if (is_adr(inst))
+            return found_adr(at, adr_target(inst, at), out_tgt);
+    }
+    return NULL;
+}
+
+static void *adr_back_thumb(uintptr_t site, size_t max_back,
+    uintptr_t map_start, uintptr_t *out_tgt) {
+    size_t n = max_back >= 2 ? max_back / 2 : 64;
+    uintptr_t at = site & ~(uintptr_t)1;
+    while (n-- && at - map_start >= 2) {
+        uint16_t hw;
+        uint16_t prev;
+        at -= 2;
+        memcpy(&hw, (const void *)at, 2);
+        if (t16_is_adr(hw))
+            return found_adr(at, t16_adr_target(hw, at), out_tgt);
+        if (at - map_start < 2)
+            break;
+        memcpy(&prev, (const void *)(at - 2), 2);
+        if (thumb_is32(prev) && t32_is_adr(prev, hw))
+            return found_adr(at - 2, t32_adr_target(prev, hw, at - 2),
+                out_tgt);
+    }
+    return NULL;
+}
+
 GPWNAPI void *adr_back(void *site, size_t max_back, gpwn_isa isa,
     uintptr_t *out_tgt) {
     if (!site)
@@ -1032,79 +1022,21 @@ GPWNAPI void *adr_back(void *site, size_t max_back, gpwn_isa isa,
     if (isa == GPWN_ISA_HOST)
         isa = isa_host();
     size_t steps = max_back ? max_back : 256;
+    proc_map map;
+    uintptr_t map_start = proc_map_at((uintptr_t)site, &map) ? map.start : 0;
 
-    if (isa == GPWN_ISA_AARCH64) {
-        uintptr_t pc = (uintptr_t)site & ~3ull;
-        size_t n = steps / 4;
-        if (!n)
-            n = 64;
-        for (size_t i = 1; i <= n; i++) {
-            uintptr_t at = pc - i * 4u;
-            uint32_t inst;
-            memcpy(&inst, (const void *)(uintptr_t)at, 4);
-            if (!a64_is_adr(inst))
-                continue;
-            uintptr_t tgt = a64_adr_target(inst, at);
-            if (out_tgt)
-                *out_tgt = tgt;
-            return (void *)(uintptr_t)at;
-        }
+    switch (isa) {
+    case GPWN_ISA_AARCH64:
+        return adr_back_words((uintptr_t)site, steps, map_start, a64_is_adr,
+            a64_adr_target, out_tgt);
+    case GPWN_ISA_ARM:
+        return adr_back_words((uintptr_t)site, steps, map_start, a32_is_adr,
+            a32_adr_target, out_tgt);
+    case GPWN_ISA_THUMB:
+        return adr_back_thumb((uintptr_t)site, steps, map_start, out_tgt);
+    default:
         return NULL;
     }
-
-    if (isa == GPWN_ISA_ARM) {
-        uintptr_t pc = (uintptr_t)site & ~3ull;
-        size_t n = steps / 4;
-        if (!n)
-            n = 64;
-        for (size_t i = 1; i <= n; i++) {
-            uintptr_t at = pc - i * 4u;
-            uint32_t inst;
-            memcpy(&inst, (const void *)(uintptr_t)at, 4);
-            if (!a32_is_adr(inst))
-                continue;
-            uintptr_t tgt = a32_adr_target(inst, at);
-            if (out_tgt)
-                *out_tgt = tgt;
-            return (void *)(uintptr_t)at;
-        }
-        return NULL;
-    }
-
-    if (isa == GPWN_ISA_THUMB) {
-        uintptr_t pc = (uintptr_t)site & ~1ull;
-        size_t n = steps / 2;
-        if (!n)
-            n = 64;
-        for (size_t i = 1; i <= n; i++) {
-            uintptr_t at = pc - i * 2u;
-            uint16_t hw1;
-            memcpy(&hw1, (const void *)(uintptr_t)at, 2);
-            if (t16_is_adr(hw1)) {
-                uintptr_t tgt = t16_adr_target(hw1, at);
-                if (out_tgt)
-                    *out_tgt = tgt;
-                return (void *)(uintptr_t)at;
-            }
-            if (at >= 2) {
-                uint16_t prev;
-                memcpy(&prev, (const void *)(uintptr_t)(at - 2), 2);
-                if (thumb_is32(prev)) {
-                    uint16_t hw2 = hw1;
-                    hw1 = prev;
-                    if (t32_is_adr(hw1, hw2)) {
-                        uintptr_t tgt = t32_adr_target(hw1, hw2, at - 2);
-                        if (out_tgt)
-                            *out_tgt = tgt;
-                        return (void *)(uintptr_t)(at - 2);
-                    }
-                }
-            }
-        }
-        return NULL;
-    }
-
-    return NULL;
 }
 
 GPWNAPI void *str_xref(const char *libname, const char *str,
@@ -1128,26 +1060,25 @@ GPWNAPI size_t str_xref_with(const char *libname, const char *str,
     void *b = find_str(libname, with_str, str_flags);
     if (!a || !b)
         return 0;
-    gpwn_xref xs[32];
-    gpwn_xref ys[32];
-    size_t nx = xref_n(libname, a, xref_kinds, xs, 32);
-    size_t ny = xref_n(libname, b, xref_kinds, ys, 32);
+    enum { MAX_XREFS = 32 };
+    gpwn_xref xs[MAX_XREFS];
+    gpwn_xref ys[MAX_XREFS];
+    size_t nx = xref_n(libname, a, xref_kinds, xs, MAX_XREFS);
+    size_t ny = xref_n(libname, b, xref_kinds, ys, MAX_XREFS);
+    if (!nx)
+        return 0;
+    void *with_fns[MAX_XREFS];
+    for (size_t j = 0; j < ny; j++)
+        with_fns[j] = fn_start(ys[j].site, 0x2000, GPWN_ISA_HOST);
+
     size_t n = 0;
     for (size_t i = 0; i < nx && n < max; i++) {
-        void *fa = fn_start(xs[i].site, 0x2000, GPWN_ISA_HOST);
-        if (!fa)
-            continue;
-        int share = 0;
-        for (size_t j = 0; j < ny; j++) {
-            void *fb = fn_start(ys[j].site, 0x2000, GPWN_ISA_HOST);
-            if (fb == fa) {
-                share = 1;
-                break;
-            }
-        }
-        if (!share)
-            continue;
-        out[n++] = xs[i];
+        void *fn = fn_start(xs[i].site, 0x2000, GPWN_ISA_HOST);
+        int shared = 0;
+        for (size_t j = 0; fn && j < ny && !shared; j++)
+            shared = with_fns[j] == fn;
+        if (shared)
+            out[n++] = xs[i];
     }
     return n;
 }

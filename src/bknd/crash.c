@@ -154,15 +154,14 @@ static void write_text(int fd, const char *s)
 
 static void write_uint(int fd, unsigned int v)
 {
-	char tmp[16];
-	size_t n = 0;
+	char tmp[3 * sizeof(v)];
+	char *p = tmp + sizeof(tmp);
 
 	do {
-		tmp[n++] = (char)('0' + (v % 10u));
+		*--p = (char)('0' + (v % 10u));
 		v /= 10u;
-	} while (v && n < sizeof(tmp));
-	while (n > 0)
-		write_all(fd, &tmp[--n], 1);
+	} while (v);
+	write_all(fd, p, (size_t)(tmp + sizeof(tmp) - p));
 }
 
 static void write_hex_ptr(int fd, uintptr_t v)

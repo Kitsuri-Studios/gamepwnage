@@ -27,7 +27,6 @@
 #include "reloc.h"
 
 enum {
-    A64_NANO_SHELL_LEN = 4,
     RELOC_OUT_CAP = 256,
     MAX_JUMP_LEN = 32,
 };
@@ -96,7 +95,11 @@ static void *install_chained(hook_handle *handle, uintptr_t prev)
     uint8_t *tramp = handle->trampoline_addr;
     uint8_t code[sizeof(void *) + MAX_JUMP_LEN];
     size_t entry = 0;
-    if (handle->rbyte_len == A64_MICRO_SHELL_LEN) {
+    if (handle->rbyte_len == A64_NANO_SHELL_LEN) {
+        if (!reloc_aarch64_emit_jumpback(code, sizeof(code), &entry,
+                (uintptr_t)handle->fake))
+            return NULL;
+    } else if (handle->rbyte_len == A64_MICRO_SHELL_LEN) {
         memcpy(code, &handle->fake, sizeof(void *));
         entry = sizeof(void *);
     }
@@ -107,7 +110,10 @@ static void *install_chained(hook_handle *handle, uintptr_t prev)
 
     bool patched;
     handle->flags = GPWN_AARCH64_LEGACYHOOK;
-    if (handle->rbyte_len == A64_MICRO_SHELL_LEN) {
+    if (handle->rbyte_len == A64_NANO_SHELL_LEN) {
+        handle->flags = GPWN_AARCH64_NANOHOOK;
+        patched = a64_write_nano_shell(handle->address, tramp);
+    } else if (handle->rbyte_len == A64_MICRO_SHELL_LEN) {
         handle->flags = GPWN_AARCH64_MICROHOOK;
         patched = write_micro_shell(handle);
     } else if (handle->rbyte_len == A64_MULTI_SHELL_LEN) {
@@ -135,9 +141,7 @@ static void *install_nano(hook_handle *handle)
     if (!write_mem(tramp, code, entry + original_len))
         return NULL;
 
-    uint32_t words = (uint32_t)(trampoline_delta(handle) >> 2);
-    uint32_t b_tramp = 0x14000000u | (words & 0x03ffffffu);
-    if (!write_mem(handle->address, &b_tramp, sizeof(b_tramp)))
+    if (!a64_write_nano_shell(handle->address, tramp))
         return NULL;
     handle->flags = GPWN_AARCH64_NANOHOOK;
     return tramp + entry;

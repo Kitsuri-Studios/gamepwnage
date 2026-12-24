@@ -245,6 +245,8 @@ static bool morig_build(void *page, uintptr_t site, const uint8_t *bytes,
 static bool site_patch(gpwn_site *s, void *dst)
 {
 #if defined(GPWN_ARCH_AARCH64)
+    if (s->leg < A64_MULTI_SHELL_LEN)
+        return a64_write_nano_shell(s->site, dst);
     return a64_write_multi_shell(s->site, dst);
 #elif defined(GPWN_ARCH_ARM)
     if (s->is_thumb)
@@ -437,15 +439,15 @@ static void chain_unlink(gpwn_site *s, hook_handle *h)
     s->count--;
 }
 
-static int hook_flags(int is_thumb)
+static int hook_flags(const gpwn_site *s)
 {
 #if defined(GPWN_ARCH_AARCH64)
-    (void)is_thumb;
-    return GPWN_AARCH64_LEGACYHOOK;
+    return s->leg == A64_NANO_SHELL_LEN ? GPWN_AARCH64_NANOHOOK
+        : GPWN_AARCH64_LEGACYHOOK;
 #elif defined(GPWN_ARCH_ARM)
-    return GPWN_ARM_LEGACYHOOK | (is_thumb ? GPWN_ARM_THUMB : 0);
+    return GPWN_ARM_LEGACYHOOK | (s->is_thumb ? GPWN_ARM_THUMB : 0);
 #else
-    (void)is_thumb;
+    (void)s;
     return GPWN_X86_SHORTHOOK;
 #endif
 }
@@ -463,7 +465,7 @@ static hook_handle *add_handle_locked(gpwn_site *s, void *fake,
     h->fake = fake;
     h->rbyte_len = s->leg;
     memcpy(h->backup, s->backup, s->leg);
-    h->flags = hook_flags(s->is_thumb);
+    h->flags = hook_flags(s);
     h->mchained = true;
     h->menabled = true;
     h->msite = s;
@@ -509,8 +511,9 @@ static size_t site_steal_len(const gpwn_site *s, const uint8_t *code,
     (void)s;
     (void)code;
     (void)cap;
-    (void)foreign_len;
-    return A64_MULTI_SHELL_LEN;
+    // the original of a smaller hook resumes right behind its shell
+    int is_small_hook = foreign_len && foreign_len < A64_MULTI_SHELL_LEN;
+    return is_small_hook ? A64_NANO_SHELL_LEN : A64_MULTI_SHELL_LEN;
 #elif defined(GPWN_ARCH_ARM)
     if (foreign_len)
         return foreign_len;

@@ -29,6 +29,7 @@ static inline void free_hook_page(void *page, size_t page_size) {
 
 #if defined(__aarch64__)
 enum {
+    A64_NANO_SHELL_LEN   = 4,
     A64_MICRO_SHELL_LEN  = 12,
     A64_MULTI_SHELL_LEN  = 16,
     A64_LEGACY_SHELL_LEN = 20,
@@ -47,12 +48,31 @@ static inline bool a64_write_multi_shell(void *site, void *dst) {
     return write_mem(site, shell, sizeof(shell));
 }
 
-/* target and length of a hook shell already sitting at site */
+/* b dst. false when dst is out of its +-128 MiB range */
+static inline bool a64_write_nano_shell(void *site, const void *dst) {
+    int64_t delta = (int64_t)((intptr_t)dst - (intptr_t)site);
+    if (delta < -((int64_t)1 << 27) || delta >= ((int64_t)1 << 27))
+        return false;
+    uint32_t b = 0x14000000u | ((uint32_t)(delta >> 2) & 0x03ffffffu);
+    return write_mem(site, &b, sizeof(b));
+}
+
+/* target and length of a hook shell already sitting at site. a function that
+ * is just a branch reads as a nano shell, which hooks it correctly too. */
 static inline bool a64_read_shell(const uint8_t *code, uintptr_t site,
     uintptr_t *target, size_t *shell_len) {
     uint32_t w[3];
     memcpy(w, code, sizeof(w));
 
+    int is_b = (w[0] & 0xfc000000u) == 0x14000000u;
+    if (is_b) {
+        int64_t words = (int64_t)(w[0] & 0x03ffffffu);
+        if (words & (1 << 25))
+            words -= 1 << 26;
+        *target = site + (uintptr_t)(words * 4);
+        *shell_len = A64_NANO_SHELL_LEN;
+        return true;
+    }
     if (w[0] == A64_LDR_X17_PC8 && w[1] == A64_BR_X17) {
         memcpy(target, code + 8, sizeof(*target));
         *shell_len = A64_MULTI_SHELL_LEN;

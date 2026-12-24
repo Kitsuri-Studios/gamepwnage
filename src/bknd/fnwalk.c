@@ -174,13 +174,15 @@ static size_t prologue_run(const uint8_t *code, size_t avail, gpwn_isa isa) {
 }
 
 /* start of the prologue run that reaches at, which holds a prologue insn */
-static uintptr_t prologue_run_start(uintptr_t at, uintptr_t map_end,
-    gpwn_isa isa) {
+static uintptr_t prologue_run_start(uintptr_t at, size_t max_back,
+    uintptr_t map_end, gpwn_isa isa) {
     enum { MAX_X86_RUN = 8, MAX_A64_RUN = 16, WINDOW = 48 };
     int is_x86 = isa == GPWN_ISA_X64 || isa == GPWN_ISA_X86;
     size_t max_run = is_x86 ? MAX_X86_RUN
         : (isa == GPWN_ISA_AARCH64 ? MAX_A64_RUN : 0);
     uintptr_t start = at;
+    if (max_run > max_back)
+        max_run = max_back;
 
     for (size_t back = code_step(isa); back <= max_run; back += code_step(isa)) {
         uintptr_t cand = at - back;
@@ -222,7 +224,8 @@ GPWNAPI void *fn_start(const void *site, size_t max_back, gpwn_isa isa) {
         if (!avail)
             break;
         if (is_prologue((const void *)cand, avail, isa))
-            return (void *)prologue_run_start(cand, map_end, isa);
+            return (void *)prologue_run_start(cand, max_back - off, map_end,
+                isa);
     }
     return NULL;
 }

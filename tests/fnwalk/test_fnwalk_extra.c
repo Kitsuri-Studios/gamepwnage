@@ -216,10 +216,17 @@ static int check_nano_target_x86_slot(void)
 static int check_entry(const void *code, size_t len, size_t next,
 	gpwn_isa isa, const char *name)
 {
-	const uint8_t *fn = code;
+	size_t last = next - 4;
+	uint8_t *fn = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
-	TEST_REQUIRE(fn_start(fn + next - 4, next - 4, isa) == (void *)fn, name);
+	TEST_REQUIRE(fn != MAP_FAILED, "mmap entry");
+	memcpy(fn, code, len);
+	TEST_REQUIRE(fn_start(fn + last, last, isa) == (void *)fn, name);
+	TEST_REQUIRE(fn_start(fn + last, last - 1, isa) != (void *)fn,
+		"fn_start went past max_back");
 	TEST_REQUIRE(fn_next(fn, len, isa) == (void *)(fn + next), name);
+	munmap(fn, 4096);
 	return 0;
 }
 

@@ -81,7 +81,11 @@ function(gpwn_module_test name)
 	endif()
 endfunction()
 
-gpwn_module_test(proc SOURCES proc/test_proc.c)
+gpwn_module_test(proc SOURCES proc/test_proc.c LIBS pthread)
+# qemu-aarch64 itself crashes when threads read /proc/self/maps at the same time
+if(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+	target_compile_definitions(gpwn_test_proc PRIVATE GPWN_TEST_NO_MAPS_RACE=1)
+endif()
 gpwn_module_test(mem SOURCES mem/test_mem.c)
 gpwn_module_test(memscan SOURCES memscan/test_memscan.c)
 gpwn_module_test(nop SOURCES nop/test_nop.c)

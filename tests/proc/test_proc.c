@@ -1,9 +1,11 @@
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "mem.h"
 #include "proc.h"
 #include "tester/suite.h"
 
@@ -156,6 +158,62 @@ static int test_note_and_forget_split_maps(void)
 	return 0;
 }
 
+#if !defined(GPWN_TEST_NO_MAPS_RACE)
+enum { RACERS = 8, RACE_ROUNDS = 400 };
+
+static void *race_maps(void *arg)
+{
+	const char *lib = lib_name();
+	size_t page = (size_t)sysconf(_SC_PAGESIZE);
+	uintptr_t code = (uintptr_t)race_maps;
+	int slot = (int)(intptr_t)arg;
+	intptr_t failures = 0;
+
+	for (int i = 0; i < RACE_ROUNDS; i++) {
+		void *near = mmap_near((void *)code, page, PROT_READ | PROT_WRITE);
+		uint32_t word;
+
+		if (near == MAP_FAILED)
+			return (void *)(intptr_t)1;
+		*(volatile int *)near = slot;
+		failures += get_prot((uintptr_t)near) != (PROT_READ | PROT_WRITE);
+		failures += !(get_prot(code) & PROT_EXEC);
+		failures += !read_mem(&word, (void *)code, sizeof(word));
+		failures += !get_proc_mem((uintptr_t)near, &word, sizeof(word))
+			|| word != (uint32_t)slot;
+		failures += !is_code(code, 0) || (lib && is_code(code, lib));
+		if (i % 16 == slot)
+			proc_maps_invalidate();
+		munmap(near, page);
+		proc_maps_forget((uintptr_t)near, page);
+	}
+	return (void *)failures;
+}
+
+static int test_threads_share_the_cache(void)
+{
+	pthread_t threads[RACERS];
+	intptr_t failures = 0;
+
+	for (int i = 0; i < RACERS; i++)
+		TEST_REQUIRE(pthread_create(&threads[i], 0, race_maps,
+			(void *)(intptr_t)i) == 0, "race thread");
+	for (int i = 0; i < RACERS; i++) {
+		void *result;
+		pthread_join(threads[i], &result);
+		failures += (intptr_t)result;
+	}
+	TEST_REQUIRE(failures == 0, "map cache lost a mapping under threads");
+	return 0;
+}
+#else
+static int test_threads_share_the_cache(void)
+{
+	fprintf(stderr, "soft skip maps race under qemu-aarch64\n");
+	return 0;
+}
+#endif
+
 TEST_MAIN("proc",
 	TEST_CASE(test_map_count),
 	TEST_CASE(test_map_fill),
@@ -163,4 +221,5 @@ TEST_MAIN("proc",
 	TEST_CASE(test_lib_maps),
 	TEST_CASE(test_proc_mem),
 	TEST_CASE(test_exe_and_protstr),
-	TEST_CASE(test_note_and_forget_split_maps))
+	TEST_CASE(test_note_and_forget_split_maps),
+	TEST_CASE(test_threads_share_the_cache))

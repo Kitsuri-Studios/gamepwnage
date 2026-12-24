@@ -17,6 +17,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
@@ -39,9 +40,12 @@ GPWNAPI void clear_cache(void *start, void *end)
 
 static long page_size_cached(void)
 {
-    static long page;
-    if (!page)
+    static atomic_long cached;
+    long page = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (!page) {
         page = sysconf(_SC_PAGESIZE);
+        atomic_store_explicit(&cached, page, memory_order_relaxed);
+    }
     return page;
 }
 

@@ -511,21 +511,24 @@ static int xref_build_locked(const char *libname) {
     xref_drop_locked();
     if (isa_host() != GPWN_ISA_AARCH64)
         return 0;
-    proc_map *maps = NULL;
     unsigned int nmaps = 0;
-    if (!get_lib_maps(libname, &maps, &nmaps))
+    proc_map *maps = lib_maps_copy(libname, &nmaps);
+    if (!maps)
         return 0;
-    for (unsigned int i = 0; i < nmaps; i++) {
+    int ok = 1;
+    for (unsigned int i = 0; i < nmaps && ok; i++) {
         if (!(maps[i].prot & PROT_EXEC))
             continue;
         size_t len = maps[i].end - maps[i].start;
         if (len < 4)
             continue;
-        if (!xref_index_a64((const uint32_t *)(uintptr_t)maps[i].start,
-                len / 4, maps[i].start)) {
-            xref_drop_locked();
-            return 0;
-        }
+        ok = xref_index_a64((const uint32_t *)(uintptr_t)maps[i].start,
+            len / 4, maps[i].start);
+    }
+    free(maps);
+    if (!ok) {
+        xref_drop_locked();
+        return 0;
     }
     if (g_rx_n)
         xref_sort(g_rx, g_rx_n);
@@ -569,24 +572,9 @@ static int map_ok_str(const proc_map *m, int pass_rodata) {
     return 1;
 }
 
-static void *find_str_maps(const char *libname, const char *str,
-    int flags, void *after, void **out, size_t max, size_t *filled) {
-    if (filled)
-        *filled = 0;
-    if (!str)
-        return NULL;
-    flags = str_flags_norm(flags);
-    size_t nlen = strlen(str);
-    if (flags & GPWN_STR_NUL)
-        nlen += 1;
-    if (!nlen)
-        return NULL;
-
-    proc_map *maps = NULL;
-    unsigned int map_count = 0;
-    if (!get_lib_maps(libname, &maps, &map_count))
-        return NULL;
-
+static void *find_str_in_maps(const proc_map *maps, unsigned int map_count,
+    const char *str, size_t nlen, int flags, void *after, void **out,
+    size_t max, size_t *filled) {
     int want_ro = (flags & GPWN_STR_RODATA) && !(flags & GPWN_STR_ANY_READ);
     int passes = want_ro ? 2 : 1;
     void *first = NULL;
@@ -630,6 +618,29 @@ static void *find_str_maps(const char *libname, const char *str,
 
     if (filled)
         *filled = nout;
+    return first;
+}
+
+static void *find_str_maps(const char *libname, const char *str,
+    int flags, void *after, void **out, size_t max, size_t *filled) {
+    if (filled)
+        *filled = 0;
+    if (!str)
+        return NULL;
+    flags = str_flags_norm(flags);
+    size_t nlen = strlen(str);
+    if (flags & GPWN_STR_NUL)
+        nlen += 1;
+    if (!nlen)
+        return NULL;
+
+    unsigned int map_count = 0;
+    proc_map *maps = lib_maps_copy(libname, &map_count);
+    if (!maps)
+        return NULL;
+    void *first = find_str_in_maps(maps, map_count, str, nlen, flags, after,
+        out, max, filled);
+    free(maps);
     return first;
 }
 
@@ -881,9 +892,9 @@ GPWNAPI size_t xref_buf(const void *code, size_t code_len, uintptr_t code_va,
 static size_t xref_live_scan(const char *libname, uintptr_t target,
     unsigned kinds, gpwn_xref *out, size_t max) {
     gpwn_isa isa = isa_host();
-    proc_map *maps = NULL;
     unsigned int map_count = 0;
-    if (!get_lib_maps(libname, &maps, &map_count))
+    proc_map *maps = lib_maps_copy(libname, &map_count);
+    if (!maps)
         return 0;
     size_t total = 0;
     for (unsigned int i = 0; i < map_count && total < max; i++) {
@@ -893,6 +904,7 @@ static size_t xref_live_scan(const char *libname, uintptr_t target,
         total += xref_buf((void *)maps[i].start, len, maps[i].start,
             target, kinds, isa, out + total, max - total);
     }
+    free(maps);
     return total;
 }
 

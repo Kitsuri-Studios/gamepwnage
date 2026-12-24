@@ -533,6 +533,45 @@ static int check_match_imm_where(void)
 	return 0;
 }
 
+static __attribute__((noinline)) int caller_leaf(volatile int *p)
+{
+	return *p + 3;
+}
+
+static __attribute__((noinline)) int leaf_caller(volatile int *p)
+{
+	return caller_leaf(p) * 5;
+}
+
+static int check_bl_caller_u32(void)
+{
+	volatile int v = 1;
+	gpwn_slot slots[] = {
+		{ "leaf", (uintptr_t)caller_leaf, GPWN_SLOT_HAND | GPWN_SLOT_HIT },
+		{ "caller", 0, 0 },
+	};
+	gpwn_derive_rule rule = {
+		.op = GPWN_DRV_BL_CALLER,
+		.flags = GPWN_DRV_F_REQ,
+		.out = "caller",
+		.in = "leaf",
+		.xref_kinds = GPWN_XREF_BL,
+	};
+	gpwn_derive_ctx ctx = { .lib = "gpwn_test_derive_extra" };
+	gpwn_derive_report rep;
+
+	TEST_REQUIRE(leaf_caller(&v) == 20, "bl_caller victim");
+	TEST_REQUIRE(derive_run(&ctx, slots, 2, &rule, 1, &rep) == 0
+		&& slots[1].addr, "bl_caller without a filter");
+	slots[1].addr = 0;
+	/* v keeps the needle out of any literal pool */
+	rule.u32 = 0x9e3779b9u ^ ((uint32_t)v * 0x01010101u);
+	rule.mask = 0xffffffffu;
+	TEST_REQUIRE(derive_run(&ctx, slots, 2, &rule, 1, &rep) != 0
+		&& !slots[1].addr, "bl_caller ignored the u32 filter");
+	return 0;
+}
+
 TEST_MAIN("derive_extra",
 	TEST_CASE(check_bl_where_span),
 	TEST_CASE(check_data_ref_span),
@@ -541,4 +580,5 @@ TEST_MAIN("derive_extra",
 	TEST_CASE(check_multi_flag),
 	TEST_CASE(check_many_functions),
 	TEST_CASE(check_find_imm),
-	TEST_CASE(check_match_imm_where))
+	TEST_CASE(check_match_imm_where),
+	TEST_CASE(check_bl_caller_u32))

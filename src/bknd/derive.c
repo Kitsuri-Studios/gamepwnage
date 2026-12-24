@@ -196,7 +196,7 @@ static unsigned rule_kinds(const gpwn_derive_rule *r, unsigned fallback) {
     return r->xref_kinds ? r->xref_kinds : fallback;
 }
 
-static gpwn_fn_pred rule_caller_pred(const gpwn_derive_rule *r) {
+static gpwn_fn_pred rule_pred(const gpwn_derive_rule *r) {
     return (gpwn_fn_pred){
         .size_min = r->size_min,
         .size_max = r->size_max,
@@ -208,15 +208,10 @@ static gpwn_fn_pred rule_caller_pred(const gpwn_derive_rule *r) {
         .match_imm = r->match_imm,
         .rd = r->rd,
         .imm = r->imm,
+        .prologue = (r->flags & GPWN_DRV_F_PROL) != 0,
+        .u32 = r->u32,
+        .umask = r->mask,
     };
-}
-
-static gpwn_fn_pred rule_callee_pred(const gpwn_derive_rule *r) {
-    gpwn_fn_pred pred = rule_caller_pred(r);
-    pred.prologue = (r->flags & GPWN_DRV_F_PROL) != 0;
-    pred.u32 = r->u32;
-    pred.umask = r->mask;
-    return pred;
 }
 
 static int rule_has_args(const gpwn_derive_ctx *ctx,
@@ -349,7 +344,7 @@ static int apply_bl_where(const rule_run *run, void *in) {
     size_t flen = fn_span(in, run->span, run->isa);
     if (!flen)
         return miss(run, "no fn span");
-    gpwn_fn_pred pred = rule_callee_pred(r);
+    gpwn_fn_pred pred = rule_pred(r);
     if (r->str && run->ctx->lib) {
         pred.must_ref = (uintptr_t)find_str(run->ctx->lib, r->str,
             rule_str_flags(r));
@@ -385,7 +380,7 @@ static int has_addr(const uintptr_t *addrs, size_t n, uintptr_t addr) {
 static int apply_bl_caller(const rule_run *run, void *in) {
     enum { MAX_CALL_SITES = 64, MAX_CALLERS = 32 };
     const gpwn_derive_rule *r = run->r;
-    gpwn_fn_pred pred = rule_caller_pred(r);
+    gpwn_fn_pred pred = rule_pred(r);
     if (r->str)
         pred.must_ref = slot_get(run->slots, run->nslots, r->str);
 
@@ -411,7 +406,7 @@ static int apply_bl_caller(const rule_run *run, void *in) {
 static int apply_vt_pick(const rule_run *run, void *in) {
     const char *lib = run->ctx->lib;
     uintptr_t vt = (uintptr_t)in;
-    gpwn_fn_pred pred = rule_callee_pred(run->r);
+    gpwn_fn_pred pred = rule_pred(run->r);
     if (!wants_unique(run))
         return set_out_or_miss(run,
             (void *)vt_pick(vt, &pred, run->r->nth, lib, run->isa),

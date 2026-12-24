@@ -189,27 +189,12 @@ static int32_t sign_extend(int32_t v, int bits)
     return (v ^ m) - m;
 }
 
-static bool fetch_arm_bytes(uintptr_t addr, uintptr_t src_vmaddr,
-    const uint8_t *src, size_t src_len, void *dst, size_t n)
-{
-    if (addr >= src_vmaddr && addr + n <= src_vmaddr + src_len) {
-        memcpy(dst, src + (addr - src_vmaddr), n);
-        return true;
-    }
-    memcpy(dst, (const void *)addr, n);
-    return true;
-}
-
-static bool reloc_thumb16(relo_buf *b, uintptr_t pc, uint16_t insn,
-    uintptr_t src_vmaddr, const uint8_t *src, size_t src_len)
+static bool reloc_thumb16(relo_buf *b, uintptr_t pc, uint16_t insn)
 {
     // LDR Rt [PC,#imm] literal
     if ((insn & 0xf800) == 0x4800) {
         unsigned rt = (insn >> 8) & 7;
         uint32_t lit_addr = (uint32_t)((pc & ~3u) + ((insn & 0xff) << 2));
-        (void)src_vmaddr;
-        (void)src;
-        (void)src_len;
         return emit_thumb_ldr_from_addr(b, rt, lit_addr);
     }
 
@@ -292,8 +277,7 @@ static bool reloc_thumb16(relo_buf *b, uintptr_t pc, uint16_t insn,
     return rb_u16(b, insn);
 }
 
-static bool reloc_thumb32(relo_buf *b, uintptr_t pc, uint16_t hw1, uint16_t hw2,
-    uintptr_t src_vmaddr, const uint8_t *src, size_t src_len)
+static bool reloc_thumb32(relo_buf *b, uintptr_t pc, uint16_t hw1, uint16_t hw2)
 {
     // TBB / TBH [PC, Rm]
     if ((hw1 & 0xfff0) == 0xe8d0 && ((hw2 & 0xfff0) == 0xf000 || (hw2 & 0xfff0) == 0xf010)) {
@@ -371,9 +355,6 @@ static bool reloc_thumb32(relo_buf *b, uintptr_t pc, uint16_t hw1, uint16_t hw2,
         uint32_t addr = (uint32_t)pc + (u ? imm12 : -imm12);
         if (rt == 15)
             return false;
-        (void)src_vmaddr;
-        (void)src;
-        (void)src_len;
         if ((hw1 & 0xff7f) == 0xf85f)
             return emit_thumb_ldrx_from_addr(b, rt, addr, 0);
         if ((hw1 & 0xff7f) == 0xf81f)
@@ -432,8 +413,7 @@ static bool emit_a32_cond_branch(relo_buf *b, unsigned cond, uint32_t dst,
     return rb_u32(b, dst);
 }
 
-static bool reloc_a32(relo_buf *b, uintptr_t pc, uint32_t insn,
-    uintptr_t src_vmaddr, const uint8_t *src, size_t src_len)
+static bool reloc_a32(relo_buf *b, uintptr_t pc, uint32_t insn)
 {
     unsigned cond = (insn >> 28) & 0xf;
 
@@ -467,10 +447,6 @@ static bool reloc_a32(relo_buf *b, uintptr_t pc, uint32_t insn,
         int is_byte = (insn & 0x00400000) != 0;
         if (rt == 15)
             return false;
-        (void)src_vmaddr;
-        (void)src;
-        (void)src_len;
-
         if (!rb_u32(b, 0xe59fc000))
             return false;
         if (!rb_u32(b, 0xea000000))
@@ -533,11 +509,11 @@ GPWNAPI bool reloc_arm(uintptr_t src_vmaddr, const void *src, size_t want_len,
                     break;
                 uint16_t hw2;
                 memcpy(&hw2, s + i + 2, 2);
-                if (!reloc_thumb32(&b, pc, hw1, hw2, src_vmaddr, s, want_len))
+                if (!reloc_thumb32(&b, pc, hw1, hw2))
                     return false;
                 i += 4;
             } else {
-                if (!reloc_thumb16(&b, pc, hw1, src_vmaddr, s, want_len))
+                if (!reloc_thumb16(&b, pc, hw1))
                     return false;
                 i += 2;
             }
@@ -547,7 +523,7 @@ GPWNAPI bool reloc_arm(uintptr_t src_vmaddr, const void *src, size_t want_len,
             uint32_t insn;
             memcpy(&insn, s + i, 4);
             uintptr_t pc = src_vmaddr + i + 8;
-            if (!reloc_a32(&b, pc, insn, src_vmaddr, s, want_len))
+            if (!reloc_a32(&b, pc, insn))
                 return false;
             i += 4;
         }

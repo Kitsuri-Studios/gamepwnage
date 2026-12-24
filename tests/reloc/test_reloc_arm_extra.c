@@ -46,29 +46,15 @@ static int test_a32_cond_branch_shell(void)
 	uint32_t code = 0x0a000001u;
 	uint8_t out[64];
 	gpwn_reloc_result res;
-	uint32_t br;
-	int32_t imm;
-	size_t target;
 
-	memset(out, 0, sizeof(out));
-	memset(&res, 0, sizeof(res));
 	TEST_REQUIRE(reloc_arm(0x1000, &code, 4, 0, out, sizeof(out), &res),
 		"a32 cond branch reloc failed");
-	TEST_REQUIRE(res.reloc_size == 24, "a32 cond branch size");
-	br = word_at(out, 0);
-	TEST_REQUIRE((br >> 28) == 0u, "a32 cond branch lost EQ");
-	imm = (int32_t)(br & 0x00ffffffu);
-	if (imm & 0x00800000)
-		imm |= ~0x00ffffff;
-	target = (size_t)(imm * 4 + 8);
-	TEST_REQUIRE(target == 8, "a32 cond taken path must land at the LDR");
-	TEST_REQUIRE((word_at(out, target) & 0xffff0000u) == 0xe59f0000u,
-		"a32 cond taken path did not enter the literal load");
-	TEST_REQUIRE((word_at(out, target) & 0xfffu) == 4, "a32 cond literal offset");
-	TEST_REQUIRE(word_at(out, 20) == 0x100cu, "a32 cond literal target");
-	TEST_REQUIRE((word_at(out, 4) & 0x0e000000u) == 0x0a000000u,
-		"a32 cond fallthrough is not B");
-	TEST_REQUIRE(word_at(out, 12) == 0xe12fff1cu, "a32 cond third word is not BX");
+	TEST_REQUIRE(res.reloc_size == 12, "a32 cond branch size");
+	TEST_REQUIRE(word_at(out, 0) == 0x059ff000u,
+		"a32 cond branch is not ldreq pc, [pc]");
+	TEST_REQUIRE(word_at(out, 4) == 0xea000000u,
+		"a32 cond fallthrough is not B over the literal");
+	TEST_REQUIRE(word_at(out, 8) == 0x100cu, "a32 cond literal target");
 	return 0;
 }
 
@@ -78,14 +64,12 @@ static int test_a32_cond_bl_shell(void)
 	uint8_t out[64];
 	gpwn_reloc_result res;
 
-	memset(out, 0, sizeof(out));
-	memset(&res, 0, sizeof(res));
 	TEST_REQUIRE(reloc_arm(0x1000, &code, 4, 0, out, sizeof(out), &res),
 		"a32 cond bl reloc failed");
-	TEST_REQUIRE((word_at(out, 0) >> 28) == 0u, "a32 cond bl predicate");
-	TEST_REQUIRE(word_at(out, 12) == 0xe12fff3cu, "a32 cond bl is not BLX");
-	TEST_REQUIRE(word_at(out, 16) == 0xea000000u, "a32 cond bl return skip");
-	TEST_REQUIRE(word_at(out, 20) == 0x100cu, "a32 cond bl literal");
+	TEST_REQUIRE(word_at(out, 0) == 0x1a000003u, "a32 cond bl skip is not bne");
+	TEST_REQUIRE(word_at(out, 8) == 0xe12fff3cu, "a32 cond bl is not BLX");
+	TEST_REQUIRE(word_at(out, 12) == 0xea000000u, "a32 cond bl return skip");
+	TEST_REQUIRE(word_at(out, 16) == 0x100cu, "a32 cond bl literal");
 	return 0;
 }
 
@@ -189,7 +173,7 @@ static int test_thumb_tbb_tbh(void)
 	}
 	TEST_REQUIRE(tbb_byte, "tbb index must not be scaled in the table address");
 	TEST_REQUIRE(!tbh_half, "tbb emitted a halfword load");
-	TEST_REQUIRE(hw[n - 1] == 0x4760, "tbb bx ip");
+	TEST_REQUIRE(hw[n - 1] == 0xbd06, "tbb pops its target into pc");
 	memset(out, 0, sizeof(out));
 	memset(&res, 0, sizeof(res));
 	TEST_REQUIRE(reloc_arm(0x1000, tbh, 4, 1, out, sizeof(out), &res),
@@ -257,6 +241,205 @@ static int test_a32_pc_operands_run(void)
 	return 0;
 }
 
+enum { MAX_CODE = 32, RET_FILL = 1, LAST_ARG = 16 };
+
+typedef struct {
+	const char *name;
+	uint8_t code[MAX_CODE];
+	size_t len;
+	size_t stolen; /* leading bytes that move to the trampoline */
+	int flags; /* RET_FILL: bx lr behind the code, else a byte pattern */
+} moved_code;
+
+/* Hook the code by hand: relocate into a scratch buffer, copy that to its
+ * page, trash the stolen bytes. The results must not change. */
+static int check_moved(const moved_code *c, uint8_t *site, uint8_t *page,
+	int is_thumb)
+{
+	int (*fn)(int) = (int (*)(int))((uintptr_t)site | (unsigned)is_thumb);
+	int (*moved)(int) = (int (*)(int))((uintptr_t)page | (unsigned)is_thumb);
+	const uint32_t ret = is_thumb ? 0x47704770u : 0xe12fff1eu;
+	int want[LAST_ARG + 1];
+	uint8_t out[256];
+	gpwn_reloc_result res;
+
+	for (size_t i = 0; i < 64; i++)
+		site[i] = c->flags & RET_FILL ? (uint8_t)(ret >> (i % 4 * 8))
+			: (uint8_t)(i * 7 + 1);
+	memcpy(site, c->code, c->len);
+	if (!(c->flags & RET_FILL))
+		memcpy(site + c->len, &ret, is_thumb ? 2 : 4);
+	__builtin___clear_cache((char *)site, (char *)site + 64);
+	for (int arg = 0; arg <= LAST_ARG; arg += 4)
+		want[arg] = fn(arg);
+
+	TEST_REQUIRE(reloc_arm((uintptr_t)site, site, c->stolen, is_thumb, out,
+		sizeof(out), &res), c->name);
+	TEST_REQUIRE(res.orig_size == c->stolen, c->name);
+	TEST_REQUIRE(reloc_arm_emit_jumpback(out, sizeof(out), &res.reloc_size,
+		(uintptr_t)site + c->stolen, is_thumb), c->name);
+	memcpy(page, out, res.reloc_size);
+	memset(site, 0xff, c->stolen);
+	__builtin___clear_cache((char *)page, (char *)page + sizeof(out));
+	__builtin___clear_cache((char *)site, (char *)site + 64);
+	for (int arg = 0; arg <= LAST_ARG; arg += 4)
+		TEST_REQUIRE(moved(arg) == want[arg], c->name);
+	return 0;
+}
+
+#define HW(x) (uint8_t)((x) & 0xff), (uint8_t)((x) >> 8)
+#define W32(x) HW((x) & 0xffff), HW((x) >> 16)
+
+static int test_thumb_moved_code_runs(void)
+{
+	static const moved_code cases[] = {
+		{ "ldr r0, [pc, #4]", {HW(0x4801)}, 2, 2, 0 },
+		{ "ldr.w r0, [pc, #8]", {HW(0xf8df), HW(0x0008)}, 4, 4, 0 },
+		{ "ldr.w r0, [pc, #-4]", {HW(0xbf00), HW(0xbf00), HW(0xf85f),
+			HW(0x0004)}, 8, 8, 0 },
+		{ "ldrb.w r0, [pc, #5]", {HW(0xf89f), HW(0x0005)}, 4, 4, 0 },
+		{ "ldrsb.w r0, [pc, #28]", {HW(0xf99f), HW(0x001c)}, 4, 4, 0 },
+		{ "ldrsh.w r0, [pc, #30]", {HW(0xf9bf), HW(0x001e)}, 4, 4, 0 },
+		{ "pld [pc, #8]", {HW(0xf89f), HW(0xf008)}, 4, 4, 0 },
+		{ "ldr.w ip keeps r3", {HW(0x4603), HW(0xf8df), HW(0xc008),
+			HW(0x4463), HW(0x4618)}, 10, 10, 0 },
+		{ "add r1, pc keeps ip", {HW(0x4684), HW(0x4479), HW(0x4660)}, 6, 6,
+			0 },
+		{ "vldr keeps ip", {HW(0x4684), HW(0xed9f), HW(0x0a02), HW(0x4660)},
+			8, 8, 0 },
+		{ "adr r0, #8", {HW(0xa002)}, 2, 2, 0 },
+		{ "adr.w r0, #16", {HW(0xf20f), HW(0x0010)}, 4, 4, 0 },
+		{ "adr.w r0, #-16", {HW(0xf2af), HW(0x0010)}, 4, 4, 0 },
+		{ "movw r0, #0xf123", {HW(0xf24f), HW(0x1023)}, 4, 4, 0 },
+		{ "movt r0, #0xf123", {HW(0xf2cf), HW(0x1023)}, 4, 4, 0 },
+		{ "mov r0, pc", {HW(0x4678)}, 2, 2, 0 },
+		{ "add r0, pc", {HW(0x4478)}, 2, 2, 0 },
+		{ "add ip, pc", {HW(0x4684), HW(0x44fc), HW(0x4660)}, 6, 6, 0 },
+		{ "vldr s0, [pc, #8]", {HW(0xed9f), HW(0x0a02), HW(0xee10),
+			HW(0x0a10)}, 8, 8, 0 },
+		{ "vldr d0, [pc, #8]", {HW(0xed9f), HW(0x0b02), HW(0xec51),
+			HW(0x0b10), HW(0x4408)}, 10, 10, 0 },
+		{ "ldrd r0, r1, [pc, #8]", {HW(0xe9df), HW(0x0102), HW(0x4408)},
+			6, 6, 0 },
+		{ "tbb [pc, r0]", {HW(0x0880), HW(0xe8df), HW(0xf000),
+			3, 5, 7, 9, 3, 0, HW(0x200a), HW(0x4770), HW(0x200b),
+			HW(0x4770), HW(0x200c), HW(0x4770), HW(0x200d), HW(0x4770)},
+			28, 6, RET_FILL },
+		{ "cbz forward", {HW(0xb100), HW(0x3001), HW(0x3002)}, 6, 6,
+			RET_FILL },
+		{ "cbnz outside", {HW(0xb930), HW(0x3001)}, 4, 4, RET_FILL },
+		{ "beq forward", {HW(0x2804), HW(0xd000), HW(0x3001), HW(0x3002)},
+			8, 8, RET_FILL },
+		{ "bne outside", {HW(0x2804), HW(0xd104), HW(0x3001)}, 6, 6,
+			RET_FILL },
+		{ "bne backward", {HW(0x2103), HW(0x3005), HW(0x3901), HW(0xd1fc)},
+			8, 8, RET_FILL },
+		{ "beq.w forward", {HW(0x2804), HW(0xf000), HW(0x8001), HW(0x3001),
+			HW(0x3002)}, 10, 10, RET_FILL },
+		{ "b forward", {HW(0xe000), HW(0x3001), HW(0x3002)}, 6, 6,
+			RET_FILL },
+		{ "b.w forward", {HW(0xf000), HW(0xb801), HW(0x3001), HW(0x3002)},
+			8, 8, RET_FILL },
+		{ "b.w outside", {HW(0xf000), HW(0xb808), HW(0x3001)}, 6, 6,
+			RET_FILL },
+		{ "bl forward", {HW(0x4671), HW(0xf000), HW(0xf801), HW(0x3001),
+			HW(0x3002), HW(0x468e)}, 12, 12, RET_FILL },
+		{ "bl outside", {HW(0x4671), HW(0xf000), HW(0xf808), HW(0x3001),
+			HW(0x468e)}, 10, 10, RET_FILL },
+		{ "ite eq with ldr", {HW(0x2804), HW(0xbf0c), HW(0x4801),
+			HW(0x2007)}, 8, 8, 0 },
+		{ "itt ne plain", {HW(0x2804), HW(0xbf1c), HW(0x3001), HW(0x3002)},
+			8, 8, RET_FILL },
+		{ "it eq with b", {HW(0x2804), HW(0xbf08), HW(0xe004), HW(0x3001)},
+			8, 8, RET_FILL },
+		{ "it eq with add pc", {HW(0x2804), HW(0xbf08), HW(0x4478)}, 6, 6,
+			0 },
+	};
+	size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+	uint8_t *mem = mmap(0, ps * 2, PROT_READ | PROT_WRITE | PROT_EXEC,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	int failed = 0;
+
+	TEST_REQUIRE(mem != MAP_FAILED, "moved mmap");
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		failed |= check_moved(&cases[i], mem + 64, mem + ps, 1);
+		failed |= check_moved(&cases[i], mem + 66, mem + ps, 1);
+	}
+	munmap(mem, ps * 2);
+	return failed;
+}
+
+static int test_a32_moved_code_runs(void)
+{
+	static const moved_code cases[] = {
+		{ "bne backward", {W32(0xe3a01003), W32(0xe2800005),
+			W32(0xe2511001), W32(0x1afffffc)}, 16, 16, RET_FILL },
+		{ "beq forward", {W32(0xe3500004), W32(0x0a000000),
+			W32(0xe2800001), W32(0xe2800002)}, 16, 16, RET_FILL },
+		{ "ldr and add pc keep ip", {W32(0xe1a0c000), W32(0xe59f1004),
+			W32(0xe08f2001), W32(0xe1a0000c)}, 16, 16, 0 },
+		{ "beq outside keeps ip", {W32(0xe1a0c000), W32(0xe3500004),
+			W32(0x0a000002), W32(0xe1a0000c), W32(0xe12fff1e),
+			W32(0xe12fff1e), W32(0xe28c0009)}, 28, 12, RET_FILL },
+		{ "push and pop pc", {W32(0xe92d4010), W32(0xe8bd8010)}, 8, 8,
+			RET_FILL },
+	};
+	size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+	uint8_t *mem = mmap(0, ps * 2, PROT_READ | PROT_WRITE | PROT_EXEC,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	int failed = 0;
+
+	TEST_REQUIRE(mem != MAP_FAILED, "a32 moved mmap");
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+		failed |= check_moved(&cases[i], mem + 64, mem + ps, 0);
+	munmap(mem, ps * 2);
+	return failed;
+}
+
+/* small getters keep their literal inside the bytes a hook overwrites */
+static int test_thumb_stolen_literals(void)
+{
+	static const moved_code cases[] = {
+		{ "ldr r0", {HW(0x4800), HW(0x4770), W32(0x12345678)}, 8, 8, 0 },
+		{ "ldrsh.w r0", {HW(0xf9bf), HW(0x0004), HW(0x4770), HW(0xbf00),
+			HW(0x8765), HW(0xbf00)}, 12, 12, 0 },
+		{ "vldr d0", {HW(0xed9f), HW(0x0b02), HW(0xec51), HW(0x0b10),
+			HW(0x4408), HW(0x4770), W32(0x11111111), W32(0x22222222)},
+			20, 20, 0 },
+	};
+	size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+	uint8_t *mem = mmap(0, ps * 2, PROT_READ | PROT_WRITE | PROT_EXEC,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	int failed = 0;
+
+	TEST_REQUIRE(mem != MAP_FAILED, "stolen literal mmap");
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+		failed |= check_moved(&cases[i], mem + 64, mem + ps, 1);
+	munmap(mem, ps * 2);
+	return failed;
+}
+
+static int test_thumb_refused(void)
+{
+	static const struct {
+		const char *name;
+		uint16_t code[4];
+	} cases[] = {
+		{ "bx pc", {0x4778, 0xbf00, 0xbf00, 0xbf00} },
+		{ "add pc, r0", {0x4487, 0xbf00, 0xbf00, 0xbf00} },
+		{ "adr to overwritten data", {0xa000, 0x4770, 0x6261, 0x0063} },
+		{ "tbb with an overwritten table", {0xe8df, 0xf000, 0x0201, 0xbf00} },
+	};
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		uint8_t out[128];
+		gpwn_reloc_result res;
+		TEST_REQUIRE(!reloc_arm(0x1000, cases[i].code, 8, 1, out,
+			sizeof(out), &res), cases[i].name);
+	}
+	return 0;
+}
+
 static int test_a32_pc_operand_refused(void)
 {
 	const uint32_t ldr_pc_pc_ip = 0xe79ff10cu;
@@ -271,6 +454,10 @@ static int test_a32_pc_operand_refused(void)
 TEST_MAIN("reloc-arm-extra",
 	TEST_CASE(test_a32_pc_operands_run),
 	TEST_CASE(test_a32_pc_operand_refused),
+	TEST_CASE(test_a32_moved_code_runs),
+	TEST_CASE(test_thumb_moved_code_runs),
+	TEST_CASE(test_thumb_stolen_literals),
+	TEST_CASE(test_thumb_refused),
 	TEST_CASE(test_a32_bl_shell),
 	TEST_CASE(test_a32_cond_branch_shell),
 	TEST_CASE(test_a32_cond_bl_shell),

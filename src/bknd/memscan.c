@@ -385,13 +385,15 @@ GPWNAPI void *get_sigscan_result(sigscan_handle *handle) {
     if(!handle || handle->next == (void*)-1)
         return (void*)-1;
     int required_prot = PROT_READ;
-    int block_size = 1;
+    size_t block_size = 1;
     if(handle->flags & GPWN_SIGSCAN_WMEM)
         required_prot |= PROT_WRITE;
     if(handle->flags & GPWN_SIGSCAN_XMEM) {
         required_prot |= PROT_EXEC;
-#if defined(__aarch64__) || defined(__arm__)
+#if defined(__aarch64__)
         block_size = 4;
+#elif defined(__arm__)
+        block_size = 2; // thumb code
 #endif
     }
     scan_cache *cache = load_cache(handle);
@@ -419,7 +421,7 @@ GPWNAPI void *get_sigscan_result(sigscan_handle *handle) {
         size_t offset = search_sigpattern(&cache->ctx, data, data_len,
             handle->sig, handle->mask, handle->sig_size, block_size);
         if(offset != (size_t)-1) {
-            handle->next = data + offset + 1;
+            handle->next = data + offset + block_size;
             return data + offset;
         }
     }

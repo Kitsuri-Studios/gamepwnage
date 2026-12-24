@@ -112,7 +112,45 @@ static int test_nibble_wildcard(void)
 	return 0;
 }
 
+static int test_exec_finds_every_hit(void)
+{
+#if defined(__aarch64__)
+	static const size_t offsets[] = {64, 72, 256};
+#else
+	static const size_t offsets[] = {64, 74, 256};
+#endif
+	enum { HITS = sizeof(offsets) / sizeof(offsets[0]) };
+	/* volatile keeps the finished pattern out of this binary's own code */
+	volatile uint8_t seed = 0x91;
+	uint8_t mark[8];
+	uint8_t mask[8];
+	size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+	uint8_t *code = mmap(0, ps, PROT_READ | PROT_WRITE,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	sigscan_handle *h;
+
+	TEST_REQUIRE(code != MAP_FAILED, "exec mmap");
+	for (size_t i = 0; i < sizeof(mark); i++) {
+		mark[i] = (uint8_t)(seed + i * 0x3b);
+		mask[i] = 0xff;
+	}
+	for (size_t i = 0; i < HITS; i++)
+		memcpy(code + offsets[i], mark, sizeof(mark));
+	TEST_REQUIRE(mprotect(code, ps, PROT_READ | PROT_EXEC) == 0,
+		"exec mprotect");
+	h = sigscan_setup_raw(mark, mask, sizeof(mark), 0, GPWN_SIGSCAN_XMEM);
+	TEST_REQUIRE(h != 0, "exec setup");
+	for (size_t i = 0; i < HITS; i++)
+		TEST_REQUIRE(get_sigscan_result(h) == (void *)(code + offsets[i]),
+			"exec scan skipped a hit");
+	TEST_REQUIRE(get_sigscan_result(h) == (void *)-1, "exec scan extra hit");
+	sigscan_cleanup(h);
+	munmap(code, ps);
+	return 0;
+}
+
 TEST_MAIN("memscan",
 	TEST_CASE(test_bad_and_null),
 	TEST_CASE(test_find_blob),
-	TEST_CASE(test_nibble_wildcard))
+	TEST_CASE(test_nibble_wildcard),
+	TEST_CASE(test_exec_finds_every_hit))

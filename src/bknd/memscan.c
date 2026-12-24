@@ -340,9 +340,9 @@ GPWNAPI sigscan_handle *sigscan_setup_raw(byte *sigbyte, byte *mask,
         return NULL;
     }
     memcpy(handle->mask, mask, sig_size);
-    // a wild byte must not be required to match, even if the pat still has junk there
+    // the SIMD compare masks only the data, so ignored bits must be 0 here
     for(size_t i = 0; i < sig_size; i++)
-        handle->sig[i] = mask[i] ? sigbyte[i] : 0;
+        handle->sig[i] = sigbyte[i] & mask[i];
     handle->sig_size = sig_size;
     return handle;
 }

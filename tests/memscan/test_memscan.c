@@ -149,8 +149,38 @@ static int test_exec_finds_every_hit(void)
 	return 0;
 }
 
+/* long enough for the widest SIMD compare, with junk under the ignored bits */
+static int test_raw_partial_mask(void)
+{
+	volatile uint8_t seed = 0x17;
+	uint8_t sig[40];
+	uint8_t mask[40];
+	size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+	uint8_t *reg = mmap(0, ps, PROT_READ | PROT_WRITE,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	uint8_t *plant = reg + 128;
+	sigscan_handle *h;
+	void *r = 0;
+
+	TEST_REQUIRE(reg != MAP_FAILED, "partial mmap");
+	for (size_t i = 0; i < sizeof(sig); i++) {
+		plant[i] = (uint8_t)(seed + i * 0x2d);
+		mask[i] = i % 3 ? 0xff : 0xf0;
+		sig[i] = plant[i] ^ (uint8_t)~mask[i];
+	}
+	h = sigscan_setup_raw(sig, mask, sizeof(sig), 0, GPWN_SIGSCAN_WMEM);
+	TEST_REQUIRE(h != 0, "partial setup");
+	while (r != (void *)plant && r != (void *)-1)
+		r = get_sigscan_result(h);
+	sigscan_cleanup(h);
+	munmap(reg, ps);
+	TEST_REQUIRE(r == (void *)plant, "ignored signature bits were compared");
+	return 0;
+}
+
 TEST_MAIN("memscan",
 	TEST_CASE(test_bad_and_null),
 	TEST_CASE(test_find_blob),
 	TEST_CASE(test_nibble_wildcard),
-	TEST_CASE(test_exec_finds_every_hit))
+	TEST_CASE(test_exec_finds_every_hit),
+	TEST_CASE(test_raw_partial_mask))

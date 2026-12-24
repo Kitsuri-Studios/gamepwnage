@@ -62,7 +62,8 @@ static int test_slot_swap(void)
 	return 0;
 }
 
-static void *g_fake_vt[3];
+/* initialized so it lives in a map named after this binary */
+static void *volatile g_fake_vt[3] = { (void *)real_vfn };
 
 static int test_is_code(void)
 {
@@ -95,9 +96,48 @@ static int test_vt_find(void)
 	return 0;
 }
 
+/* absent from every other table: the library's own cache is scanned too */
+static int late_vfn(void)
+{
+	return 10;
+}
+
+static int slots_hold(uintptr_t fn, uintptr_t want)
+{
+	uintptr_t slots[64];
+	size_t n = vt_slots(fn, "gpwn_test_vftable", slots, 64);
+
+	for (size_t i = 0; i < n; i++) {
+		if (slots[i] == want)
+			return 1;
+	}
+	return 0;
+}
+
+static int test_slots_cache_key(void)
+{
+	uintptr_t slots[8];
+	uintptr_t added = (uintptr_t)late_vfn;
+
+	proc_maps_invalidate();
+	g_fake_vt[0] = (void *)real_vfn;
+	g_fake_vt[1] = (void *)fake_vfn;
+	g_fake_vt[2] = 0;
+	TEST_REQUIRE(slots_hold((uintptr_t)fake_vfn, (uintptr_t)real_vfn)
+		&& !slots_hold((uintptr_t)fake_vfn, added), "slots before the change");
+	TEST_REQUIRE(vt_slots((uintptr_t)fake_vfn, "libc.so", slots, 8) == 0,
+		"slots cached for one library returned for another");
+	g_fake_vt[2] = (void *)late_vfn;
+	proc_maps_invalidate();
+	TEST_REQUIRE(slots_hold((uintptr_t)fake_vfn, added),
+		"slots survived proc_maps_invalidate");
+	return 0;
+}
+
 TEST_MAIN("vftable",
 	TEST_CASE(test_guards),
 	TEST_CASE(test_vt_of),
 	TEST_CASE(test_slot_swap),
 	TEST_CASE(test_is_code),
-	TEST_CASE(test_vt_find))
+	TEST_CASE(test_vt_find),
+	TEST_CASE(test_slots_cache_key))

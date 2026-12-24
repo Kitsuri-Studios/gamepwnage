@@ -16,8 +16,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <pthread.h>
 #include <link.h>
 #include <sys/mman.h>
 
@@ -462,42 +464,125 @@ GPWNAPI int vt_find(uintptr_t fn, const char *lib,
     return n ? 0 : -1;
 }
 
-#define GPWN_VT_CACHE 8
+enum {
+    VT_CACHE_ENTRIES = 8,
+    VT_CACHE_LIB_MAX = 256,
+    VT_MAX_SLOTS = 512,
+};
+
+/* differs once a library was loaded or unloaded, or the maps invalidated */
 typedef struct {
-    uintptr_t fn;
-    uintptr_t head;
-    uintptr_t buf[512];
-    size_t    n;
-} gpwn_vt_cache_ent;
-static gpwn_vt_cache_ent g_vt_cache[GPWN_VT_CACHE];
-static unsigned g_vt_cache_i;
+    unsigned long long loads;
+    unsigned long long unloads;
+    unsigned int maps_generation;
+} vt_layout;
+
+typedef struct {
+    uintptr_t fn; // 0 marks a free entry
+    char lib[VT_CACHE_LIB_MAX];
+    uintptr_t slots[VT_MAX_SLOTS];
+    size_t n;
+} vt_cache_entry;
+
+static pthread_mutex_t g_vt_lock = PTHREAD_MUTEX_INITIALIZER;
+static vt_cache_entry g_vt_cache[VT_CACHE_ENTRIES];
+static unsigned g_vt_cache_next;
+static vt_layout g_vt_cache_layout;
+
+static int vt_read_load_counters(struct dl_phdr_info *info, size_t size,
+    void *arg) {
+    vt_layout *layout = (vt_layout *)arg;
+    // older loaders pass a shorter struct without the counters
+    if (size >= offsetof(struct dl_phdr_info, dlpi_subs)
+            + sizeof(info->dlpi_subs)) {
+        layout->loads = info->dlpi_adds;
+        layout->unloads = info->dlpi_subs;
+    }
+    return 1;
+}
+
+static vt_layout vt_current_layout(void) {
+    vt_layout layout = { .maps_generation = proc_maps_generation() };
+    dl_iterate_phdr(vt_read_load_counters, &layout);
+    return layout;
+}
+
+static int vt_same_layout(const vt_layout *a, const vt_layout *b) {
+    return a->loads == b->loads && a->unloads == b->unloads
+        && a->maps_generation == b->maps_generation;
+}
+
+static size_t copy_slots(uintptr_t *out, size_t max, const uintptr_t *slots,
+    size_t n) {
+    size_t k = n < max ? n : max;
+    memcpy(out, slots, k * sizeof(uintptr_t));
+    return k;
+}
+
+static size_t vt_cache_get(const vt_layout *layout, uintptr_t fn,
+    const char *lib, uintptr_t *out, size_t max) {
+    size_t n = 0;
+    pthread_mutex_lock(&g_vt_lock);
+    if (!vt_same_layout(&g_vt_cache_layout, layout)) {
+        for (unsigned i = 0; i < VT_CACHE_ENTRIES; i++)
+            g_vt_cache[i].fn = 0;
+        g_vt_cache_layout = *layout;
+    }
+    for (unsigned i = 0; i < VT_CACHE_ENTRIES && !n; i++) {
+        const vt_cache_entry *e = &g_vt_cache[i];
+        if (e->fn == fn && strcmp(e->lib, lib) == 0)
+            n = copy_slots(out, max, e->slots, e->n);
+    }
+    pthread_mutex_unlock(&g_vt_lock);
+    return n;
+}
+
+static void vt_cache_put(const vt_layout *layout, uintptr_t fn,
+    const char *lib, const uintptr_t *slots, size_t n) {
+    size_t lib_size = strlen(lib) + 1;
+    if (lib_size > VT_CACHE_LIB_MAX)
+        return;
+    pthread_mutex_lock(&g_vt_lock);
+    if (vt_same_layout(&g_vt_cache_layout, layout)) {
+        vt_cache_entry *e = &g_vt_cache[g_vt_cache_next++ % VT_CACHE_ENTRIES];
+        e->fn = fn;
+        e->n = n;
+        memcpy(e->lib, lib, lib_size);
+        memcpy(e->slots, slots, n * sizeof(uintptr_t));
+    }
+    pthread_mutex_unlock(&g_vt_lock);
+}
 
 GPWNAPI size_t vt_slots(uintptr_t fn, const char *lib,
     uintptr_t *out, size_t max) {
-    if (!out || !max)
+    if (!fn || !out || !max)
         return 0;
     fn = (uintptr_t)pac_strip((void *)fn);
+    if (!lib)
+        lib = "";
 
-    for (unsigned i = 0; i < GPWN_VT_CACHE; i++) {
-        gpwn_vt_cache_ent *e = &g_vt_cache[i];
-        if (e->fn != fn || !e->head)
-            continue;
-        size_t k = e->n < max ? e->n : max;
-        memcpy(out, e->buf, k * sizeof(uintptr_t));
-        return k;
-    }
+    vt_layout layout = vt_current_layout();
+    size_t cached = vt_cache_get(&layout, fn, lib, out, max);
+    if (cached)
+        return cached;
 
     gpwn_vt tabs[8];
     size_t nt = 0;
     if (vt_find(fn, lib, tabs, 8, &nt) != 0)
         return 0;
+    // is_code would answer from maps cached before a library was reloaded
+    vt_mapset maps;
+    maps.v = proc_maps_alloc(*lib ? lib : NULL, &maps.n);
+    if (!maps.v)
+        return 0;
 
-    uintptr_t buf[512];
+    uintptr_t buf[VT_MAX_SLOTS];
     size_t n = 0;
     for (size_t t = 0; t < nt; t++) {
-        for (size_t k = 0; k < tabs[t].count && n < 512; k++) {
+        for (size_t k = 0; k < tabs[t].count && n < VT_MAX_SLOTS; k++) {
             uintptr_t v = vt_q(tabs[t].head + k * sizeof(uintptr_t));
-            if (!is_code(v, lib))
+            int prot = vt_prot(&maps, v);
+            if (prot < 0 || !(prot & PROT_EXEC))
                 continue;
             int dup = 0;
             for (size_t j = 0; j < n; j++) {
@@ -511,15 +596,10 @@ GPWNAPI size_t vt_slots(uintptr_t fn, const char *lib,
         }
     }
 
-    gpwn_vt_cache_ent *e = &g_vt_cache[g_vt_cache_i++ % GPWN_VT_CACHE];
-    e->fn = fn;
-    e->head = tabs[0].head;
-    e->n = n;
-    memcpy(e->buf, buf, n * sizeof(uintptr_t));
+    free(maps.v);
 
-    size_t k = n < max ? n : max;
-    memcpy(out, buf, k * sizeof(uintptr_t));
-    return k;
+    vt_cache_put(&layout, fn, lib, buf, n);
+    return copy_slots(out, max, buf, n);
 }
 
 GPWNAPI uintptr_t vt_pick(uintptr_t fn, const gpwn_fn_pred *pred,

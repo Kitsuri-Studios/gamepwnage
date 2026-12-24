@@ -16,3 +16,6 @@ proc_map *proc_maps_alloc(const char *module, unsigned int *count);
 
 // 0 when addr is not mapped
 int proc_map_at(uintptr_t addr, proc_map *out);
+
+// goes up with every proc_maps_invalidate
+unsigned int proc_maps_generation(void);

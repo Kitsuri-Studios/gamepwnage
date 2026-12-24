@@ -263,6 +263,7 @@ static proc_map *g_pm;
 static unsigned int g_pm_n;
 static unsigned int g_pm_cap;
 static int g_pm_loaded;
+static unsigned int g_pm_generation;
 
 static void load_proc_maps(void)
 {
@@ -379,7 +380,13 @@ GPWNAPI uintptr_t get_map_end(uintptr_t addr)
 GPWNAPI void proc_maps_invalidate(void)
 {
     g_pm_loaded = 0;
+    g_pm_generation++;
     drop_lib_maps();
+}
+
+unsigned int proc_maps_generation(void)
+{
+    return g_pm_generation;
 }
 
 GPWNAPI int get_proc_mem(uintptr_t addr, void *dst, size_t n)

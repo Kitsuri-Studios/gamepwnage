@@ -413,6 +413,127 @@ static bool emit_a32_cond_branch(relo_buf *b, unsigned cond, uint32_t dst,
     return rb_u32(b, dst);
 }
 
+enum { A32_IP = 12, A32_SP = 13, A32_PC = 15 };
+enum { A32_RN_FIELD = 0x000f0000, A32_RM_FIELD = 0x0000000f };
+
+static bool emit_a32_load_imm(relo_buf *b, unsigned rd, uint32_t value)
+{
+    // LDR Rd [PC] ; B over the literal ; literal
+    return rb_u32(b, 0xe59f0000u | (rd << 12)) && rb_u32(b, 0xea000000u)
+        && rb_u32(b, value);
+}
+
+/* the register fields of insn that read the PC, 0 when there are none */
+static uint32_t a32_pc_operands(uint32_t insn)
+{
+    uint32_t rn = (insn & A32_RN_FIELD) == A32_RN_FIELD ? A32_RN_FIELD : 0;
+    uint32_t rm = (insn & A32_RM_FIELD) == A32_RM_FIELD ? A32_RM_FIELD : 0;
+    int is_misc = (insn & 0x01900000u) == 0x01000000u; // MSR, BX, MOVW, ...
+
+    switch ((insn >> 25) & 7) {
+    case 0: {
+        int is_halfword_load = (insn & 0x90) == 0x90 && (insn & 0x60) != 0;
+        int is_shift_by_imm = (insn & 0x10) == 0;
+        if (is_halfword_load)
+            return rn;
+        return is_shift_by_imm && !is_misc ? rn | rm : 0;
+    }
+    case 1:
+        return is_misc ? 0 : rn;
+    case 2:
+        return rn;
+    case 3: {
+        int is_media = (insn & 0x10) != 0;
+        return is_media ? 0 : rn;
+    }
+    case 6: {
+        int is_vldr_vstr = (insn & 0x0f200e00u) == 0x0d000a00u;
+        return is_vldr_vstr ? rn : 0;
+    }
+    default:
+        return 0;
+    }
+}
+
+/* run insn with its PC operands read from a register holding the old PC */
+static bool emit_a32_pc_operands(relo_buf *b, uint32_t pc, uint32_t insn,
+    uint32_t pc_fields)
+{
+    unsigned rd = (insn >> 12) & 0xf;
+    // an immediate in the Rm bits is taken for a register, at worst a spill
+    unsigned used = (1u << rd) | (1u << ((insn >> 16) & 0xf))
+        | (1u << (insn & 0xf));
+    unsigned tmp = A32_IP;
+    int spill = (used >> A32_IP) & 1;
+
+    if (spill) {
+        if (rd == A32_PC || (used & (1u << A32_SP)))
+            return false;
+        used |= 2u << rd; // LDRD and STRD pair
+        for (tmp = 0; (used >> tmp) & 1; tmp++)
+            ;
+        // STR tmp [SP,#-4]!
+        if (!rb_u32(b, 0xe52d0004u | (tmp << 12)))
+            return false;
+    }
+    uint32_t tmp_in_both_fields = (tmp << 16) | tmp;
+    if (!emit_a32_load_imm(b, tmp, pc)
+        || !rb_u32(b, (insn & ~pc_fields) | (tmp_in_both_fields & pc_fields)))
+        return false;
+    // LDR tmp [SP],#4
+    return !spill || rb_u32(b, 0xe49d0004u | (tmp << 12));
+}
+
+/* insn must carry the AL condition */
+static bool emit_a32_pc_relative(relo_buf *b, uint32_t pc, uint32_t insn,
+    uint32_t pc_fields)
+{
+    // LDR / LDRB Rt [PC,#imm]
+    if ((insn & 0x0f3f0000u) == 0x051f0000u) {
+        unsigned rt = (insn >> 12) & 0xf;
+        uint32_t imm12 = insn & 0xfff;
+        int is_add = (insn >> 23) & 1;
+        uint32_t ldr_from_ip = (insn & 0x00400000u) ? 0xe5dc0000u : 0xe59c0000u;
+        if (rt == A32_PC)
+            return false;
+        return emit_a32_load_imm(b, A32_IP, is_add ? pc + imm12 : pc - imm12)
+            && rb_u32(b, ldr_from_ip | (rt << 12));
+    }
+
+    // ADD / SUB Rd, PC, #imm
+    int is_add = (insn & 0x0fff0000u) == 0x028f0000u;
+    int is_sub = (insn & 0x0fff0000u) == 0x024f0000u;
+    if (is_add || is_sub) {
+        uint32_t imm8 = insn & 0xff;
+        uint32_t rot = ((insn >> 8) & 0xf) * 2;
+        uint32_t imm = rot ? ((imm8 >> rot) | (imm8 << (32 - rot))) : imm8;
+        return emit_a32_load_imm(b, (insn >> 12) & 0xf,
+            is_add ? pc + imm : pc - imm);
+    }
+    return emit_a32_pc_operands(b, pc, insn, pc_fields);
+}
+
+static bool reloc_a32_pc_relative(relo_buf *b, uint32_t pc, uint32_t insn,
+    uint32_t pc_fields)
+{
+    unsigned cond = insn >> 28;
+    size_t skip = b->len;
+    int is_conditional = cond != 0xe;
+
+    if (is_conditional && !rb_u32(b, 0))
+        return false;
+    if (!emit_a32_pc_relative(b, pc, (insn & 0x0fffffffu) | 0xe0000000u,
+            pc_fields))
+        return false;
+    if (is_conditional) {
+        // B over the sequence on the opposite condition
+        uint32_t words = (uint32_t)(b->len - skip) / 4 - 2;
+        uint32_t branch = ((cond ^ 1u) << 28) | 0x0a000000u | words;
+        memcpy(b->out + skip, &branch, sizeof(branch));
+    }
+    return true;
+}
+
 static bool reloc_a32(relo_buf *b, uintptr_t pc, uint32_t insn)
 {
     unsigned cond = (insn >> 28) & 0xf;
@@ -438,42 +559,9 @@ static bool reloc_a32(relo_buf *b, uintptr_t pc, uint32_t insn)
         return emit_a32_cond_branch(b, cond, (uint32_t)dst, link);
     }
 
-    // LDR / LDRB Rt [PC,#imm]
-    if ((insn & 0x0f7f0000) == 0x051f0000 || (insn & 0x0f7f0000) == 0x055f0000) {
-        unsigned rt = (insn >> 12) & 0xf;
-        int imm12 = insn & 0xfff;
-        int u = (insn >> 23) & 1;
-        uint32_t addr = (uint32_t)pc + (u ? imm12 : -imm12);
-        int is_byte = (insn & 0x00400000) != 0;
-        if (rt == 15)
-            return false;
-        if (!rb_u32(b, 0xe59fc000))
-            return false;
-        if (!rb_u32(b, 0xea000000))
-            return false;
-        if (!rb_u32(b, addr))
-            return false;
-        if (is_byte)
-            return rb_u32(b, 0xe5dc0000 | (rt << 12));
-        return rb_u32(b, 0xe59c0000 | (rt << 12));
-    }
-
-    // ADD / SUB Rd, PC, #imm
-    if ((insn & 0x0faf0000) == 0x028f0000 || (insn & 0x0faf0000) == 0x024f0000) {
-        unsigned rd = (insn >> 12) & 0xf;
-        uint32_t imm8 = insn & 0xff;
-        uint32_t rot = ((insn >> 8) & 0xf) * 2;
-        uint32_t imm = rot ? ((imm8 >> rot) | (imm8 << (32 - rot))) : imm8;
-        int is_sub = ((insn & 0x0faf0000) == 0x024f0000);
-        uint32_t dst = (uint32_t)pc + (is_sub ? -(int32_t)imm : (int32_t)imm);
-
-        // LDR Rd [PC] over the absolute value
-        if (!rb_u32(b, 0xe59f0000 | (rd << 12)))
-            return false;
-        if (!rb_u32(b, 0xea000000))
-            return false;
-        return rb_u32(b, dst);
-    }
+    uint32_t pc_fields = cond == 0xf ? 0 : a32_pc_operands(insn);
+    if (pc_fields)
+        return reloc_a32_pc_relative(b, (uint32_t)pc, insn, pc_fields);
 
     // LDM including PC is not relocated
     if ((insn & 0x0e500000) == 0x08100000 && (insn & (1u << 15)))

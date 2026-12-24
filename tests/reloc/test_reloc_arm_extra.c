@@ -1,5 +1,7 @@
 #include <string.h>
 #include <stdint.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "arch/arm_decode.h"
 #include "reloc.h"
@@ -202,7 +204,73 @@ static int test_thumb_tbb_tbh(void)
 	return 0;
 }
 
+/* every sequence must return the same value from its original and new address */
+static int test_a32_pc_operands_run(void)
+{
+	static const struct {
+		const char *name;
+		uint32_t words[3];
+		size_t n;
+	} cases[] = {
+		{ "add r0, pc, r0", {0xe08f0000}, 1 },
+		{ "add r0, r0, pc", {0xe080000f}, 1 },
+		{ "add r0, pc, #16", {0xe28f0010}, 1 },
+		{ "sub r0, pc, #16", {0xe24f0010}, 1 },
+		{ "mov r0, pc", {0xe1a0000f}, 1 },
+		{ "ldr r0, [pc, r0]", {0xe79f0000}, 1 },
+		{ "ldr r0, [pc, #4]", {0xe59f0004}, 1 },
+		{ "ldrb r0, [pc, #5]", {0xe5df0005}, 1 },
+		{ "ldrh r0, [pc, #6]", {0xe1df00b6}, 1 },
+		{ "cmp r0, #0; addne r0, pc, #8", {0xe3500000, 0x128f0008}, 2 },
+		{ "cmp r0, #0; ldrne r0, [pc, #4]", {0xe3500000, 0x159f0004}, 2 },
+		{ "cmp r0, #0; ldreq r0, [pc, r0]", {0xe3500000, 0x079f0000}, 2 },
+		{ "add ip, pc, ip", {0xe1a0c000, 0xe08fc00c, 0xe1a0000c}, 3 },
+		{ "ldr ip, [pc, ip]", {0xe1a0c000, 0xe79fc00c, 0xe1a0000c}, 3 },
+		{ "vldr s0, [pc, #4]; vmov r0, s0", {0xed9f0a01, 0xee100a10}, 2 },
+		{ "movw r0, #0xf00f; movt r0, #0xf00f",
+			{0xe30f000f, 0xe34f000f}, 2 },
+	};
+	const uint32_t bx_lr = 0xe12fff1eu;
+	size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+	uint8_t *src = mmap(0, ps * 2, PROT_READ | PROT_WRITE | PROT_EXEC,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	uint8_t *dst = src + ps;
+
+	TEST_REQUIRE(src != MAP_FAILED, "a32 run mmap");
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		size_t len = cases[i].n * 4;
+		gpwn_reloc_result res;
+
+		for (size_t at = 0; at < 64; at++)
+			src[at] = (uint8_t)(at * 7 + 1);
+		memcpy(src, cases[i].words, len);
+		memcpy(src + len, &bx_lr, 4);
+		TEST_REQUIRE(reloc_arm((uintptr_t)src, src, len, 0, dst, ps, &res),
+			cases[i].name);
+		memcpy(dst + res.reloc_size, &bx_lr, 4);
+		__builtin___clear_cache((char *)src, (char *)src + ps * 2);
+		for (int arg = 0; arg <= 16; arg += 4)
+			TEST_REQUIRE(((int (*)(int))src)(arg) == ((int (*)(int))dst)(arg),
+				cases[i].name);
+	}
+	munmap(src, ps * 2);
+	return 0;
+}
+
+static int test_a32_pc_operand_refused(void)
+{
+	const uint32_t ldr_pc_pc_ip = 0xe79ff10cu;
+	uint8_t out[64];
+	gpwn_reloc_result res;
+
+	TEST_REQUIRE(!reloc_arm(0x1000, &ldr_pc_pc_ip, 4, 0, out, sizeof(out), &res),
+		"a jump leaves no room to restore the spilled register");
+	return 0;
+}
+
 TEST_MAIN("reloc-arm-extra",
+	TEST_CASE(test_a32_pc_operands_run),
+	TEST_CASE(test_a32_pc_operand_refused),
 	TEST_CASE(test_a32_bl_shell),
 	TEST_CASE(test_a32_cond_branch_shell),
 	TEST_CASE(test_a32_cond_bl_shell),

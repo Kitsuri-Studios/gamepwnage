@@ -54,6 +54,24 @@ static int test_decode(void)
 	return 0;
 }
 
+static int test_rip_out_of_range(void)
+{
+	uint8_t mov_rip[6] = {0x8b, 0x05, 0x10, 0x20, 0, 0};
+	uint8_t out[6];
+	const uint64_t src = 0x100000000ull;
+	int32_t disp;
+
+	if (sizeof(void *) != 8)
+		return 0;
+	TEST_REQUIRE(x86_reloc(out, (uintptr_t)(src + 0x1000), mov_rip,
+		(uintptr_t)src, 6, 1), "near rip reloc");
+	memcpy(&disp, out + 2, 4);
+	TEST_REQUIRE(disp == 0x1010, "near rip disp");
+	TEST_REQUIRE(!x86_reloc(out, (uintptr_t)(src + 0x90000000ull), mov_rip,
+		(uintptr_t)src, 6, 1), "far rip disp was truncated");
+	return 0;
+}
+
 static int test_abs_and_reloc(void)
 {
 	uint8_t out[14];
@@ -167,6 +185,7 @@ static int test_live_patch(void)
 
 TEST_MAIN("hook86",
 	TEST_CASE(test_decode),
+	TEST_CASE(test_rip_out_of_range),
 	TEST_CASE(test_abs_and_reloc),
 	TEST_CASE(test_gotpc),
 	TEST_CASE(test_live_patch))

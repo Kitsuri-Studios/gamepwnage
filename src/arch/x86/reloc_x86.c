@@ -365,7 +365,10 @@ GPWNAPI bool x86_reloc(void *out, uintptr_t dst_addr,
 			int32_t disp;
 			memcpy(&disp, o + off + d.disp_off, 4);
 			int64_t delta = (int64_t)src_addr - (int64_t)dst_addr;
-			disp = (int32_t)((int64_t)disp + delta);
+			int64_t moved = (int64_t)disp + delta;
+			if (moved < INT32_MIN || moved > INT32_MAX)
+				return false;
+			disp = (int32_t)moved;
 			memcpy(o + off + d.disp_off, &disp, 4);
 		}
 

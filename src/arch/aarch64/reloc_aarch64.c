@@ -115,9 +115,8 @@ static bool emit_ldr_abs_reload(uint8_t *out, size_t cap, size_t *len,
     unsigned rt, uint64_t addr, int kind)
 {
     // LDR abs address into a temp then LDR/LDRSW/LDR S/D/Q from that address
-    unsigned tmp = 17;
-    if (rt == 17 && kind <= 2)
-        tmp = 16;
+    int is_gpr = kind <= 2 && rt != 31;
+    unsigned tmp = is_gpr ? rt : 17;
     if (!emit_u32(out, cap, len, 0x58000000u | (tmp & 31u) | (2u << 5)))
         return false;
     if (!emit_u32(out, cap, len, 0x14000003u))
